@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Run all picker harnesses. Exit non-zero if any harness fails.
+#
+# Usage: ./tests/picker/run_all.sh
+#        ./tests/picker/run_all.sh B M Q     # subset by iter name
+set -u
+cd "$(dirname "$0")/../.."
+
+iters=("${@}")
+if [ ${#iters[@]} -eq 0 ]; then
+  iters=(B C E F H1 H2 H3 I J K L M N Q T X AH AK AK_clipboard AL AO AS AV AW AX AY BF BG BH BI BL)
+fi
+
+total_pass=0
+total_fail=0
+failed=()
+
+for f in "${iters[@]}"; do
+  path="tests/picker/iter_${f}.lua"
+  if [ ! -f "$path" ]; then
+    echo "SKIP iter$f (no file at $path)"
+    continue
+  fi
+  out=$(nvim --headless -u tests/minimal_init.lua -c "lua dofile('$PWD/$path')" -c "qa!" 2>&1)
+  rc=$?
+  last=$(echo "$out" | grep -E "[0-9]+/[0-9]+ PASS" | tail -1)
+  n=$(echo "$last" | awk '{print $1}' | cut -d/ -f1)
+  m=$(echo "$last" | awk '{print $1}' | cut -d/ -f2)
+  if [ $rc -eq 0 ] && [ -n "$n" ] && [ "$n" = "$m" ]; then
+    printf "iter%-3s %s\n" "$f" "$last"
+    total_pass=$((total_pass + n))
+  else
+    printf "iter%-3s FAIL  (%s)\n" "$f" "${last:-no-summary}"
+    echo "$out" | grep -E "^FAIL" | sed 's/^/    /'
+    failed+=("$f")
+    total_fail=$((total_fail + 1))
+    [ -n "$n" ] && total_pass=$((total_pass + n))
+  fi
+done
+
+echo "─────────────────────"
+echo "total assertions PASS: $total_pass"
+if [ $total_fail -gt 0 ]; then
+  echo "FAILED harnesses: ${failed[*]}"
+  exit 1
+fi
+echo "all ${#iters[@]} harnesses green"

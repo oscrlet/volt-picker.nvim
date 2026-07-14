@@ -1,0 +1,2351 @@
+-- picker/ui.lua — iter W: 3-window split with tiered surfaces + inner pad +
+-- preview line numbers. No pane labels (content is self-explanatory).
+--
+-- Owns:
+--   * input float  — own buf, own border, winhl=PickerInputBg
+--       1-line buf `<lead><prompt><pat>`; cursor lives on lnum 1.
+--   * list float   — own buf, own border, winhl=PickerListBg
+--       volt-rendered list (visible_count*3 buf rows, no inner pad).
+--   * preview float — own buf, own border, winhl=PickerPreviewBg
+--       ts-highlighted scratch buf, number=on.
+--   * selection state, scroll top, match-position highlight, preview pane.
+--
+-- Public surface (see docs/picker-volt-build.md §Q):
+--   UI.new(opts) → ui
+--   ui:set_pattern(text)      ui:get_pattern()       ui:on_pattern_change(cb)
+--   ui:set_matched(list)      ui:get_selected()      ui:set_selected(i)
+--   ui:move(±N)               ui:scroll(±N)
+--   ui:on_select(cb)          ui:on_change(cb)
+--   ui:set_preview(item)      ui:open()              ui:close()
+--   ui:redraw()
+--
+-- New fields exposed (iter Q):
+--   ui.input_win, ui.input_buf
+--   ui.list_win,  ui.list_buf
+--   ui.preview_win, ui.preview_buf
+--   ui.win  → alias of input_win  (back-compat for harnesses + WinClosed)
+--   ui.buf  → alias of list_buf   (back-compat for harnesses inspecting volt)
+--
+-- Notes (iter T):
+--   * The visual divider between input / list / preview is the 3-tier bg
+--     delta from picker-visual-layering.md §2.1 (mid / sink / raised).
+--   * Cursor always lives in `input_win` on lnum 2 (insert mode). The list and
+--     preview wins are unfocused.
+--   * `_apply_sel_bg` paints the content row of the selected item; with the
+--     leading pad row in list buf, the offset is `(cursor - top) * 3 + 2`.
+--   * Vertical row gap between input and list = 1 row (iter T.2).
+--   * Inner padding: 1 leading + 1 trailing pad row in each pane; horizontal
+--     right pad of 2 cells trimmed off _inner_w. Left pad already lead=3.
+
+local api = vim.api
+local volt = require("volt")
+local strw = vim.fn.strdisplaywidth
+local cfg  = require("volt-picker.config")
+
+local M = {}
+
+local function opt(path, fallback)
+  local o = cfg.get()
+  for seg in path:gmatch("[^.]+") do
+    if type(o) ~= "table" then return fallback end
+    o = o[seg]
+  end
+  if o == nil then return fallback end
+  return o
+end
+
+-- ─── Highlight groups ─────────────────────────────────────────────────────────
+
+local function hl_exists(name)
+  return vim.fn.hlexists(name) == 1
+end
+
+--- Resolve a hl group's `bg` by walking the link chain to a concrete
+--- value. Returns nil if no bg ever resolves.
+local function resolve_bg(name)
+  local seen = {}
+  local cur = name
+  while cur and not seen[cur] do
+    seen[cur] = true
+    local ok, hl = pcall(api.nvim_get_hl, 0, { name = cur, link = false })
+    if not ok then return nil end
+    if hl.bg then return hl.bg end
+    if hl.link then
+      cur = hl.link
+    else
+      return nil
+    end
+  end
+  return nil
+end
+
+local function resolve_fg(name)
+  local seen = {}
+  local cur = name
+  while cur and not seen[cur] do
+    seen[cur] = true
+    local ok, hl = pcall(api.nvim_get_hl, 0, { name = cur, link = false })
+    if not ok then return nil end
+    if hl.fg then return hl.fg end
+    if hl.link then
+      cur = hl.link
+    else
+      return nil
+    end
+  end
+  return nil
+end
+
+-- iter AA refinement: lazy cache of `PickerSel_<hl>` variants. Each
+-- variant keeps the original group's fg (icon color, syntax color)
+-- but pins bg to PickerSelBg so the selected row reads as one block
+-- without holes where a base hl had its own bg (devicons / Function /
+-- Comment / SnacksPicker* all set bg in some themes).
+local sel_variant_cache = {}
+local function sel_variant(orig_hl)
+  if not orig_hl or orig_hl == "" then return orig_hl end
+  local hit = sel_variant_cache[orig_hl]
+  if hit then return hit end
+  local fg = resolve_fg(orig_hl)
+  local sel_bg = resolve_bg("PickerSelBg")
+  local name = "PickerSel_" .. orig_hl
+  if fg and sel_bg then
+    api.nvim_set_hl(0, name, { fg = fg, bg = sel_bg })
+  elseif fg then
+    api.nvim_set_hl(0, name, { fg = fg })
+  else
+    -- Can't resolve fg: link to PickerSelBg so at least bg matches.
+    api.nvim_set_hl(0, name, { link = "PickerSelBg" })
+  end
+  sel_variant_cache[orig_hl] = name
+  return name
+end
+
+
+--- Derive a "blended border" hl group whose fg + bg both equal the
+--- given pane's bg. Per iter R: borders read as invisible padding so
+--- each pane becomes a pure color block (§2.1 big-block aesthetic).
+local function set_blended_border(name, pane_bg_group)
+  local bg = resolve_bg(pane_bg_group)
+  if bg then
+    api.nvim_set_hl(0, name, { fg = bg, bg = bg })
+  else
+    api.nvim_set_hl(0, name, { link = pane_bg_group })
+  end
+end
+
+local function setup_highlights()
+  -- Legacy PickerNormal kept for back-compat with downstream HL link chains.
+  api.nvim_set_hl(0, "PickerNormal", { link = "NormalFloat", default = true })
+
+  -- Legacy generic border. Kept for any caller still using PickerBorder.
+  api.nvim_set_hl(0, "PickerBorder", { link = "FloatBorder", default = true })
+
+  -- Divider line (─ chars). Unused in iter Q (no in-buf divider) but kept.
+  api.nvim_set_hl(0, "PickerSeparator", { link = "LineNr", default = true })
+
+  -- ── 3-tier surface palette (iter Q/S) ──
+  -- input  : mid raised (base46 one_bg)
+  -- list   : sink, deepest (base46 darker_black)
+  -- preview: more raised, distinct from input (base46 one_bg2)
+  --
+  -- Lookup chain per pane: SnacksPicker* → base46 token → Normal/NormalFloat.
+  -- Iter S adds the base46 middle fallback so NvChad users get 3-tier
+  -- differentiation automatically even without explicit SnacksPicker* setup.
+  local base46_ok, base46 = pcall(require, "base46")
+  local pal
+  if base46_ok and base46.get_theme_tb then
+    local pal_ok, p = pcall(base46.get_theme_tb, "base_30")
+    if pal_ok then pal = p end
+  end
+
+  -- NOTE: theme-derived groups below are set WITHOUT `default = true`. They
+  -- depend on theme state (SnacksPicker*/base46) that may not exist at first
+  -- load; setup_highlights re-runs on ColorScheme, so the latest run must
+  -- WIN — `default = true` would pin a wrong early-load value forever (the
+  -- two-tone gray-column regression). See project-volt-picker-highlight-timing.
+  local function tier_hl(name, snacks_group, base46_field, fallback_link)
+    if hl_exists(snacks_group) then
+      api.nvim_set_hl(0, name, { link = snacks_group })
+    elseif pal and pal[base46_field] then
+      api.nvim_set_hl(0, name, { bg = pal[base46_field] })
+    else
+      api.nvim_set_hl(0, name, { link = fallback_link })
+    end
+  end
+
+  tier_hl("PickerInputBg",   "SnacksPickerInput",   "one_bg",       "NormalFloat")
+  tier_hl("PickerListBg",    "SnacksPickerList",    "darker_black", "Normal")
+  tier_hl("PickerPreviewBg", "SnacksPickerPreview", "one_bg2",      "NormalFloat")
+
+  -- The "> " prompt glyph.
+  api.nvim_set_hl(0, "PickerPrompt", { link = "String", default = true })
+
+  -- Filename.
+  if hl_exists("SnacksPickerFile") then
+    api.nvim_set_hl(0, "PickerFile", { link = "SnacksPickerFile" })
+  else
+    api.nvim_set_hl(0, "PickerFile", { link = "Function" })
+  end
+
+  -- Dir text (right side).
+  if hl_exists("SnacksPickerDir") then
+    api.nvim_set_hl(0, "PickerDir", { link = "SnacksPickerDir" })
+  else
+    api.nvim_set_hl(0, "PickerDir", { link = "Comment" })
+  end
+
+  -- Match-position highlight.
+  if hl_exists("SnacksPickerMatch") then
+    api.nvim_set_hl(0, "PickerMatch", { link = "SnacksPickerMatch" })
+  else
+    api.nvim_set_hl(0, "PickerMatch", { link = "Search" })
+  end
+
+  -- iter AP/AQ: status bar — single-row floating window above (or
+  -- below) the picker frame, with a 1-row breathing gap. Two segments
+  -- render as solid-bg pills floating on the editor canvas; the area
+  -- between them is transparent (PickerStatusBar links to Normal).
+  --
+  -- HL groups:
+  --   PickerStatusBar       win bg (transparent → editor Normal)
+  --   PickerStatusLeft      left pill bg + fg
+  --   PickerStatusRight     right pill bg + fg
+  api.nvim_set_hl(0, "PickerStatusBar", { link = "Normal", default = true })
+
+  -- iter BC: preview target-line band (lsp symbol / grep / diagnostic
+  -- match row). Visible cursorline-ish band so the match is locatable.
+  if hl_exists("SnacksPickerPreviewCursorLine") then
+    api.nvim_set_hl(0, "PickerPreviewTarget",
+      { link = "SnacksPickerPreviewCursorLine" })
+  elseif hl_exists("CursorLine") then
+    api.nvim_set_hl(0, "PickerPreviewTarget", { link = "CursorLine" })
+  else
+    api.nvim_set_hl(0, "PickerPreviewTarget", { link = "Visual" })
+  end
+
+  -- Status pills. Both chips sit on FLAT palette surface tiers (not a
+  -- synthesized hue tint) — matching the picker's surface language (input /
+  -- list / preview tiers) and the flat, muted calm of the theme. The
+  -- breadcrumb is the brighter pill (raised surface + primary fg); cwd recedes
+  -- (lower surface + dim grey fg). No functional accent (teal rail / gold
+  -- match / green mark) is reused, so the chips never read as a "state".
+  do
+    -- breadcrumb (left): raised flat surface + primary fg.
+    local left_bg = (pal and (pal.one_bg3 or pal.one_bg2 or pal.one_bg)) or "#3a4248"
+    local left_fg = (pal and (pal.white or pal.light_grey)) or "#d3c6aa"
+    -- cwd (right): lower surface + dim fg, intentionally recessed.
+    local right_bg = (pal and (pal.one_bg or pal.black2)) or "#1d2226"
+    local right_fg = (pal and (pal.light_grey or pal.grey_fg2)) or "#d3c6aa"
+    api.nvim_set_hl(0, "PickerStatusLeft",  { fg = left_fg,  bg = left_bg })
+    api.nvim_set_hl(0, "PickerStatusRight", { fg = right_fg, bg = right_bg })
+
+    -- iter BR (chip B+D): breadcrumb identity by COLOUR on the icon glyph
+    -- only — a muted semantic hue per source family. These are fg-only groups
+    -- (no bg), layered UNDER the pill bg group in the virt_text chunk so the
+    -- icon keeps the active pill's surface (or stays transparent when dim).
+    -- The label stays neutral; colour rides the glyph, shape rides the family.
+    local function chip_fg(key, fallback)
+      return (pal and pal[key]) or fallback
+    end
+    api.nvim_set_hl(0, "PickerChipSearch", { fg = chip_fg("yellow", "#dbbc7f") })
+    api.nvim_set_hl(0, "PickerChipGit",    { fg = chip_fg("green",  "#83c092") })
+    api.nvim_set_hl(0, "PickerChipLsp",    { fg = chip_fg("blue",   "#7393b3") })
+    api.nvim_set_hl(0, "PickerChipDiag",   { fg = chip_fg("orange", "#e69875") })
+    api.nvim_set_hl(0, "PickerChipNav",    { fg = chip_fg("teal",   "#7fbbb3") })
+    api.nvim_set_hl(0, "PickerChipAlt",    { fg = chip_fg("purple", "#d699b6") })
+
+    -- iter BR (chip D): inactive (non-current) breadcrumb pill — a faintly
+    -- raised surface (black2: one tier above the bar canvas / Normal) so the
+    -- crumb still reads as a distinct chip, with a dim grey label. It sits
+    -- clearly BELOW the current crumb (one_bg3 raised + primary fg), giving
+    -- canvas < dim < active surface tiers.
+    local dim_fg = (pal and (pal.grey_fg2 or pal.light_grey or pal.grey_fg)) or "#7a8478"
+    local dim_bg = (pal and (pal.black2 or pal.darker_black)) or "#323a40"
+    api.nvim_set_hl(0, "PickerStatusDim", { fg = dim_fg, bg = dim_bg })
+  end
+
+  -- Selected row bg. Override via config.highlight.sel_bg (hex string).
+  -- When user supplies an override, drop `default` so it wins on reapply.
+  local sel_bg_override = opt("highlight.sel_bg", nil)
+  if sel_bg_override then
+    api.nvim_set_hl(0, "PickerSelBg", { bg = sel_bg_override })
+  elseif hl_exists("SnacksPickerListCursorLine") then
+    api.nvim_set_hl(0, "PickerSelBg", { link = "SnacksPickerListCursorLine" })
+  else
+    api.nvim_set_hl(0, "PickerSelBg", { link = "Visual" })
+  end
+
+  -- iter AA: match positions on the SELECTED row need a variant whose
+  -- bg matches PickerSelBg (otherwise PickerMatch's own bg punches a
+  -- hole in the full-block sel highlight). Resolve PickerSelBg's bg and
+  -- pair it with a high-contrast accent fg (base46 yellow / fallback).
+  local function resolve_bg(group)
+    local r = api.nvim_get_hl(0, { name = group, link = false })
+    if r and r.bg then return r.bg end
+    -- one level of link traversal.
+    local linked = api.nvim_get_hl(0, { name = group })
+    if linked and linked.link then
+      local r2 = api.nvim_get_hl(0, { name = linked.link, link = false })
+      if r2 and r2.bg then return r2.bg end
+    end
+    return nil
+  end
+  local sel_bg = resolve_bg("PickerSelBg")
+  local accent_override = opt("highlight.match_accent", nil)
+  local accent = accent_override
+    or (pal and pal.yellow) or (pal and pal.red) or "#e6c384"
+  local match_default = (accent_override == nil) or nil
+  if sel_bg then
+    api.nvim_set_hl(0, "PickerMatchSel",
+      { fg = accent, bg = sel_bg, bold = true, default = match_default })
+  else
+    api.nvim_set_hl(0, "PickerMatchSel",
+      { fg = accent, bold = true, reverse = true, default = match_default })
+  end
+
+  -- Selection rail glyph. bg MUST be sel_bg — virt_text fg-only hl groups
+  -- fall through to the underlying buffer line bg (PickerListBg), NOT to
+  -- line_hl_group. Without an explicit bg the rail + its trailing space
+  -- would render as a darker_black stripe on the sel row.
+  local rail_fg_override = opt("highlight.rail_fg", nil)
+  local rail_fg          = rail_fg_override or "#7fbbb3"
+  local rail_default     = (rail_fg_override == nil) or nil
+  if sel_bg then
+    api.nvim_set_hl(0, "PickerSelRail", { fg = rail_fg, bg = sel_bg, default = rail_default })
+  else
+    api.nvim_set_hl(0, "PickerSelRail", { fg = rail_fg, default = rail_default })
+  end
+
+  -- Multi-select marker glyph. Marked rows REUSE the selection block (same
+  -- PickerSelBg full-row highlight as the cursor row); they're told apart by
+  -- the glyphs only — cursor = left rail ▌ (teal), marked = right ▐ (green).
+  -- So the marker is just a green glyph on the sel bg, mirroring PickerSelRail.
+  local mark_fg_override = opt("highlight.mark_fg", nil)
+  local mark_fg          = mark_fg_override or (pal and pal.green) or "#6cc58c"
+  local mark_default     = (mark_fg_override == nil) or nil
+  if sel_bg then
+    api.nvim_set_hl(0, "PickerMarkSel", { fg = mark_fg, bg = sel_bg, default = mark_default })
+  else
+    api.nvim_set_hl(0, "PickerMarkSel", { fg = mark_fg, default = mark_default })
+  end
+
+  -- iter X: modified-dot chip (●) for files with an unsaved loaded buffer.
+  if hl_exists("DiagnosticWarn") then
+    api.nvim_set_hl(0, "PickerModified", { link = "DiagnosticWarn" })
+  else
+    api.nvim_set_hl(0, "PickerModified", { link = "WarningMsg" })
+  end
+
+  -- iter R: per-pane blended borders. Each border group's fg + bg both
+  -- equal the corresponding pane's resolved bg → border chars are
+  -- invisible → each pane reads as one solid color block.
+  set_blended_border("PickerInputBorder",   "PickerInputBg")
+  set_blended_border("PickerListBorder",    "PickerListBg")
+  set_blended_border("PickerPreviewBorder", "PickerPreviewBg")
+end
+setup_highlights()
+
+-- Re-derive blended borders on ColorScheme so theme switches keep the
+-- big-block aesthetic intact (NvChad :Themes, base46 reload, etc.).
+-- Clear sel-variant cache on theme switch so PickerSel_* re-derive
+-- fgs from the new theme. Done before setup_highlights re-runs.
+api.nvim_create_autocmd("ColorScheme", {
+  group = api.nvim_create_augroup("PickerSelVariantInvalidate", { clear = true }),
+  callback = function() sel_variant_cache = {} end,
+})
+api.nvim_create_autocmd("ColorScheme", {
+  group = api.nvim_create_augroup("PickerUiBlendBorders", { clear = true }),
+  callback = function() pcall(setup_highlights) end,
+})
+
+-- ─── Helpers ──────────────────────────────────────────────────────────────────
+
+local function split_by_positions(text, positions, offset, base_hl, match_hl)
+  local out = {}
+  if not text or #text == 0 then return out end
+  positions = positions or {}
+  offset = offset or 1
+
+  local set = {}
+  for _, p in ipairs(positions) do
+    local local_p = p - offset + 1
+    if local_p >= 1 and local_p <= #text then
+      set[local_p] = true
+    end
+  end
+
+  local i = 1
+  while i <= #text do
+    local is_match = set[i] == true
+    local hl = is_match and match_hl or base_hl
+    local j = i
+    while j <= #text and (set[j] == true) == is_match do
+      j = j + 1
+    end
+    out[#out + 1] = { text:sub(i, j - 1), hl }
+    i = j
+  end
+  return out
+end
+
+local function basename(path)
+  local s = path or ""
+  local slash = s:match("^.*()/")
+  if not slash then return s, "" end
+  return s:sub(slash + 1), s:sub(1, slash - 1)
+end
+
+local function clamp(v, lo, hi)
+  if v < lo then return lo end
+  if v > hi then return hi end
+  return v
+end
+
+-- iter X: truncate `s` middle-out to fit `max_w` display cells, inserting `…`.
+-- iter X-fix: slicing is display-width aware AND codepoint-safe — measure
+-- with strdisplaywidth, walk chars via vim.fn.strcharpart so multi-byte /
+-- wide (CJK) dir paths are never cut mid-codepoint and never overflow.
+local function truncate_middle(s, max_w)
+  if max_w < 1 then return "" end
+  if strw(s) <= max_w then return s end
+
+  local nchars = vim.fn.strchars(s)
+  -- Width-budgeted prefix: append chars while they fit `budget` cells.
+  local function prefix(budget)
+    local acc, w = {}, 0
+    for i = 0, nchars - 1 do
+      local ch = vim.fn.strcharpart(s, i, 1)
+      local cw = strw(ch)
+      if w + cw > budget then break end
+      acc[#acc + 1] = ch
+      w = w + cw
+    end
+    return table.concat(acc), w
+  end
+  -- Width-budgeted suffix: append chars from the end while they fit.
+  local function suffix(budget)
+    local acc, w = {}, 0
+    for i = nchars - 1, 0, -1 do
+      local ch = vim.fn.strcharpart(s, i, 1)
+      local cw = strw(ch)
+      if w + cw > budget then break end
+      table.insert(acc, 1, ch)
+      w = w + cw
+    end
+    return table.concat(acc), w
+  end
+
+  if max_w < 3 then
+    -- No room for the … glyph: hard width-clip to a prefix.
+    return (prefix(max_w))
+  end
+
+  local keep = max_w - 1            -- room for the … glyph
+  local head_budget = math.floor(keep / 2)
+  local tail_budget = keep - head_budget
+  return prefix(head_budget) .. "…" .. suffix(tail_budget)
+end
+
+-- iter AH: width-aware truncate dispatcher. Mode = "middle" | "head" | "tail".
+local function truncate_path(s, max_w, mode)
+  if max_w < 1 then return "" end
+  if strw(s) <= max_w then return s end
+  mode = mode or "middle"
+  if mode == "middle" then
+    return truncate_middle(s, max_w)
+  end
+  local nchars = vim.fn.strchars(s)
+  if mode == "head" then
+    -- Keep tail: "…suffix"
+    if max_w < 2 then return "…" end
+    local acc, w = {}, 0
+    for i = nchars - 1, 0, -1 do
+      local ch = vim.fn.strcharpart(s, i, 1)
+      local cw = strw(ch)
+      if w + cw > max_w - 1 then break end
+      table.insert(acc, 1, ch)
+      w = w + cw
+    end
+    return "…" .. table.concat(acc)
+  end
+  -- tail: keep head, "prefix…"
+  if max_w < 2 then return "…" end
+  local acc, w = {}, 0
+  for i = 0, nchars - 1 do
+    local ch = vim.fn.strcharpart(s, i, 1)
+    local cw = strw(ch)
+    if w + cw > max_w - 1 then break end
+    acc[#acc + 1] = ch
+    w = w + cw
+  end
+  return table.concat(acc) .. "…"
+end
+
+-- ─── UI class ─────────────────────────────────────────────────────────────────
+
+local UI = {}
+UI.__index = UI
+
+function M.new(opts)
+  opts = opts or {}
+  -- iter AB: usable vertical area excludes cmdline + global statusline.
+  -- Without this correction, centering against vim.o.lines visually
+  -- shifts the picker upward (cmdline eats screen-bottom rows).
+  local statusline_rows = (vim.o.laststatus > 0) and 1 or 0
+  local cmd_rows        = math.max(1, vim.o.cmdheight or 1)
+  local usable_lines    = math.max(12, vim.o.lines - cmd_rows - statusline_rows)
+
+  local screen_w_cap = math.max(40, vim.o.columns - 4)
+  local screen_h_cap = math.max(12, usable_lines - 4)
+  -- Layout sources: opts (per-call) > config.layout (setup) > computed default.
+  local cfg_w = opt("layout.width",  nil)
+  local cfg_h = opt("layout.height", nil)
+  local total_width = math.min(
+    opts.width or cfg_w or math.max(120, math.floor(vim.o.columns * 0.8)),
+    screen_w_cap
+  )
+  local height = math.min(
+    opts.height or cfg_h or math.max(20, math.floor(usable_lines * 0.8)),
+    screen_h_cap
+  )
+
+  -- iter AB: round height so (height - 6) is a multiple of 3 — list
+  -- content area is consumed by N*3-row item blocks; any remainder
+  -- shows as wasted space below the last item (the gap the user saw).
+  local content_h = math.max(3, height - 6)
+  height = (content_h - (content_h % 3)) + 6
+
+  -- iter Q geometry. The bounding box is `total_width × height`. Split:
+  --   input  : top-left, 1 content row + 2 border rows = 3 visual rows.
+  --   list   : below input with 1-row gap, content_h = (height - 4) - 2.
+  --   preview: right column, full bounding-box height.
+  local cfg_preview     = opt("layout.preview",     true)
+  local cfg_preview_pct = opt("layout.preview_pct", 0.5)
+  local preview_enabled = (opts.preview ~= false) and (cfg_preview ~= false)
+  if opts.preview == false then preview_enabled = false end
+  local preview_pct = opts.preview_pct or cfg_preview_pct or 0.5
+  -- iter S geometry fix: borders consume 2 cells per pane visually; the
+  -- "gap" between adjacent panes is the cells BETWEEN borders. Solve
+  -- for left_w / right_w given a 2-cell visible horizontal gap:
+  --   total_width = (left_w + 2) + 2 (gap) + (right_w + 2)
+  --              = left_w + right_w + 6
+  -- preview_col_offset = left_w + 4  (input right border + 2 gap + preview left border)
+  local right_w, left_w
+  if preview_enabled then
+    local budget = math.max(8, total_width - 6)
+    right_w = math.max(8, math.floor(budget * preview_pct))
+    left_w  = math.max(8, budget - right_w)
+  else
+    right_w = 0
+    left_w  = total_width - 2  -- subtract input/list own border budget
+  end
+
+  -- iter W: no pane labels (content self-explanatory). Layout:
+  --   input visual:     3 rows (border + content + border)
+  --   vertical gap:     1 row
+  --   list visual:      list_content + 2 borders
+  --   total          =  H
+  -- ⇒ list_content = H - 6.
+  local list_content_h = math.max(1, height - 6)
+  local visible_count = math.max(1, math.floor(list_content_h / 3))
+
+  local self = setmetatable({
+    -- geometry
+    total_width    = total_width,
+    height         = height,
+    width          = left_w,           -- left column content width (input + list)
+    left_w         = left_w,
+    right_w        = right_w,
+    list_content_h = list_content_h,
+    preview_enabled = preview_enabled,
+    preview_pct    = preview_pct,
+    preview_width  = right_w,
+    visible_count  = visible_count,
+    xpad           = 1,                -- volt's left padding (extmark offset)
+    inner_pad      = 2,
+    lead           = 1 + 2,            -- xpad + inner_pad
+    right_pad      = 2,                -- iter T: trim _inner_w by 2 cells
+    border         = opts.border or opt("layout.border", "rounded"),
+    title          = opts.title or " Files ",
+    prompt         = opts.prompt or opt("input.prompt", "> "),
+    dir_style      = opts.dir_style or opt("display.dir_style", "right"),
+    truncate_mode  = opts.truncate  or opt("display.truncate",  "middle"),
+    -- iter AK (router adapter):
+    format         = opts.format,        -- function(item, is_sel) → segs (overrides built-in row builders)
+    -- iter BG: snacks formatter reuse. When set to a source name string,
+    -- rows are rendered by snacks's own formatter (tree / lsp_symbol /
+    -- git_status / diagnostic / ...) via picker.snacks_format, instead of
+    -- volt's flat basename row. The hand-tuned file/grep rows stay as-is;
+    -- this only activates when explicitly enabled per source.
+    snacks_format  = opts.snacks_format, -- string source name | nil
+    -- iter BG: a router preview function (dir_peek / node_peek). When set,
+    -- _render_preview invokes it through a ctx bridge so directory items
+    -- (zoxide) + router-layer menu items get the same preview as snacks.
+    preview_fn     = opts.preview_fn,
+    preview_src    = opts.preview_src,   -- "item" → read item.preview.{text,ft}; else file path
+    -- iter AP: status bar (statusline-style, top or bottom of picker).
+    -- nil = disabled. Shape: { left = string|chip, right = string|chip }.
+    _status_initial = opts.status,
+    status_position = opts.status_position or opt("status.position", "top"),
+
+    -- state
+    pattern  = "",
+    matched  = {},
+    cursor   = 1,
+    top      = 1,
+    marked   = {},  -- multi-select: keyed by stable item id (mark_key)
+
+    -- handles (3-float split — iter Q)
+    input_win   = nil, input_buf  = nil,
+    list_win    = nil, list_buf   = nil,
+    preview_win = nil, preview_buf = nil,
+    volt_ns     = nil,
+    sel_ns      = nil,
+    input_ns    = nil,
+    mark_ns     = nil,  -- iter P3/Task 2: mark-glyph extmarks
+
+    -- back-compat aliases (filled in :open())
+    win = nil,
+    buf = nil,
+
+    -- callbacks
+    _on_select         = nil,
+    _on_change         = nil,
+    _on_pattern_change = nil,
+
+    -- preview debounce
+    _preview_pending_item = nil,
+    _preview_last_key     = nil,
+
+    -- pattern-change coalesce (fast-typing perf)
+    _pending_pattern        = nil,
+    _pattern_flush_pending  = false,
+  }, UI)
+
+  return self
+end
+
+-- ─── Section builders ─────────────────────────────────────────────────────────
+
+function UI:_inner_w()
+  -- Content width inside the list float, after the `lead` leading-pad,
+  -- the trailing xpad reserved by volt's symmetric padding, and the iter T
+  -- right_pad (extra 2 cells so content stops 2 cells before the right border).
+  return math.max(1, self.width - self.lead - self.xpad - self.right_pad)
+end
+
+local function file_icon(file)
+  local ok_snacks, snacks = pcall(require, "snacks")
+  if ok_snacks and snacks and snacks.util and snacks.util.icon then
+    local ok, icon, hl = pcall(snacks.util.icon, file or "", "file")
+    if ok and icon and icon ~= "" then
+      return icon, hl or "PickerFile"
+    end
+  end
+  return "󰈔", "PickerFile"
+end
+
+function UI:_build_item_content_row(entry, is_sel)
+  local item = entry.item
+  local positions = entry.positions or {}
+  local text = item.text or ""
+  local name, dir = basename(text)
+  local name_offset = (dir ~= "" and (#dir + 2)) or 1
+
+  -- iter AA: full-block selection. On sel row, fillers + match hl swap
+  -- to PickerSelBg/PickerMatchSel variants so segment bg matches the
+  -- line_hl_group sel bg (otherwise PickerListBg/PickerMatch punch
+  -- darker_black/Search bg holes through the highlight).
+  -- Marked rows REUSE the selection block: same PickerSelBg full-row
+  -- highlight + sel_variant fgs as the cursor row (told apart only by the
+  -- glyphs — cursor = left rail ▌, marked = right ▐). So fills/variants key
+  -- off `block_sel` (cursor OR marked); the left rail itself stays is_sel-only.
+  local block_sel   = is_sel or self:is_marked(item)
+  local fill_hl     = block_sel and "PickerSelBg"    or "PickerListBg"
+  local match_hl    = block_sel and "PickerMatchSel" or "PickerMatch"
+  local function rv(g) return block_sel and sel_variant(g) or g end
+  local file_hl     = rv("PickerFile")
+  local dir_hl      = rv("PickerDir")
+  local modified_hl = rv("PickerModified")
+
+  local rail_glyph = opt("highlight.rail_glyph", "▌ ")
+  local rail_w     = strw(rail_glyph)
+  local segs = {}
+
+  if is_sel then
+    segs[#segs + 1] = { rail_glyph, "PickerSelRail" }
+  else
+    segs[#segs + 1] = { string.rep(" ", rail_w), fill_hl }
+  end
+
+  local icon, icon_hl = file_icon(item.file)
+  icon_hl = rv(icon_hl)
+  segs[#segs + 1] = { icon, icon_hl }
+  segs[#segs + 1] = { " ", fill_hl }
+
+  local name_segs = split_by_positions(name, positions, name_offset, file_hl, match_hl)
+  if #name_segs == 0 then
+    segs[#segs + 1] = { name == "" and " " or name, file_hl }
+  else
+    for _, s in ipairs(name_segs) do segs[#segs + 1] = s end
+  end
+
+  local inner_w = self:_inner_w()
+  local lead_w  = 2
+  local content_w = lead_w + strw(icon) + 1 + strw(name)
+
+  -- iter X: modified-dot chip for files with an unsaved loaded buffer.
+  local chip = ""
+  do
+    local f = item.file
+    if f and f ~= "" then
+      local b = vim.fn.bufnr(f)
+      if b and b > 0 and api.nvim_buf_is_loaded(b) and vim.bo[b].modified then
+        chip = " ●"
+      end
+    end
+  end
+  local chip_w = strw(chip)
+
+  -- iter AH: dir_style — "right" full path, "hide" no dir, "parent"
+  -- last path component only.
+  local dir_style = self.dir_style or "right"
+  if dir_style == "hide" then
+    dir = ""
+  elseif dir_style == "parent" and dir ~= "" then
+    dir = dir:match("([^/\\]+)$") or dir
+  end
+
+  -- iter X / AH: truncate dir if it would overflow the pane.
+  local dir_budget = inner_w - content_w - 1  -- 1 for the chip/space margin
+  if dir ~= "" and strw(dir) > dir_budget and dir_budget >= 3 then
+    dir = truncate_path(dir, dir_budget, self.truncate_mode)
+  end
+  local dir_w = strw(dir)
+
+  local gap = math.max(1, inner_w - content_w - dir_w - chip_w)
+  segs[#segs + 1] = { string.rep(" ", gap), fill_hl }
+
+  -- iter X: chip sits at the right edge, between name gap-fill and dir.
+  if chip ~= "" then
+    segs[#segs + 1] = { chip, modified_hl }
+  end
+
+  if dir ~= "" then
+    local dir_segs = split_by_positions(dir, positions, 1, dir_hl, match_hl)
+    if #dir_segs == 0 then
+      segs[#segs + 1] = { dir, dir_hl }
+    else
+      for _, s in ipairs(dir_segs) do segs[#segs + 1] = s end
+    end
+  end
+
+  return segs
+end
+
+-- iter AD: grep items carry `item.line` (matched line content) + `item.pos`
+-- (line number) + `item.positions` (byte offsets WITHIN item.line, populated
+-- by snacks grep transform from rg's MATCH_SEP markers). Render them with
+-- filename:line + content so the match positions land on the actual matched
+-- chars instead of being applied (incorrectly) to a basename-split path.
+function UI:_build_grep_content_row(entry, is_sel)
+  local item = entry.item
+  local file = item.file or ""
+  local name = vim.fn.fnamemodify(file, ":t")
+  if name == "" then name = file end
+  local line_content = item.line or ""
+  local line_num = item.pos and item.pos[1] or nil
+  local positions = item.positions or {}
+
+  -- Marked rows reuse the selection block (see _build_item_content_row).
+  local block_sel  = is_sel or self:is_marked(item)
+  local fill_hl    = block_sel and "PickerSelBg"    or "PickerListBg"
+  local match_hl   = block_sel and "PickerMatchSel" or "PickerMatch"
+  local function rv(g) return block_sel and sel_variant(g) or g end
+  local file_hl    = rv("PickerFile")
+  local dir_hl     = rv("PickerDir")
+  local content_hl = file_hl
+
+  local rail_glyph = opt("highlight.rail_glyph", "▌ ")
+  local rail_w     = strw(rail_glyph)
+  local segs = {}
+  if is_sel then
+    segs[#segs + 1] = { rail_glyph, "PickerSelRail" }
+  else
+    segs[#segs + 1] = { string.rep(" ", rail_w), fill_hl }
+  end
+
+  local icon, icon_hl = file_icon(file)
+  icon_hl = rv(icon_hl)
+  segs[#segs + 1] = { icon, icon_hl }
+  segs[#segs + 1] = { " ", fill_hl }
+
+  segs[#segs + 1] = { name, file_hl }
+  if line_num then
+    segs[#segs + 1] = { ":" .. tostring(line_num), dir_hl }
+  end
+  segs[#segs + 1] = { "  ", fill_hl }
+
+  -- Width budget for the content: pane inner width minus what we've drawn.
+  local inner_w  = self:_inner_w()
+  local drawn_w  = 2 + strw(icon) + 1 + strw(name)
+    + (line_num and (1 + #tostring(line_num)) or 0) + 2
+  local content_budget = math.max(1, inner_w - drawn_w)
+  if strw(line_content) > content_budget then
+    -- Naive char-budget truncate; positions outside the visible window
+    -- get dropped by split_by_positions.
+    line_content = vim.fn.strcharpart(line_content, 0, content_budget - 1) .. "…"
+  end
+
+  if line_content ~= "" then
+    local content_segs = split_by_positions(line_content, positions, 1, content_hl, match_hl)
+    if #content_segs == 0 then
+      segs[#segs + 1] = { line_content, content_hl }
+    else
+      for _, s in ipairs(content_segs) do segs[#segs + 1] = s end
+    end
+  end
+
+  -- Right-edge fill so line_hl_group + hl_eol don't show a discontinuity.
+  local trailing = inner_w - drawn_w - strw(line_content)
+  if trailing > 0 then
+    segs[#segs + 1] = { string.rep(" ", trailing), fill_hl }
+  end
+
+  return segs
+end
+
+-- iter AN/AU: wrap a raw `{text, hl}` segment list (from a caller-supplied
+-- self.format, OR from the snacks_format converter) to preserve volt's sel
+-- rendering. Per-seg routing on a sel row:
+--   1. hl bg ≈ PickerListBg.bg (fill role)  → swap to PickerSelBg.
+--   2. hl bg distinct (badge / chip / shortcut, e.g. PickerStatusLeft whose
+--      fg+bg are designed as a contrasting PAIR) → keep original hl so the
+--      block's identity survives.
+--   3. hl has no resolvable bg (fg-only)    → sel_variant(orig fg + sel bg).
+--   4. no hl                                → PickerSelBg.
+-- `marked` rows reuse the SAME sel block (so the row tints edge-to-edge with no
+-- holes where a fg-only snacks hl would fall through to listbg), but show no
+-- left rail — only the cursor row gets ▌. (Without this, marked rows rendered
+-- via the snacks_format path kept their raw fg-only hls → a sel-bg hole exactly
+-- over the icon+text.)
+-- Truncate a raw `{text, hl}` segment list to a display-width budget, adding an
+-- ellipsis on the segment that crosses the edge (mirrors _build_grep_content_row's
+-- char-budget truncate). Keeps long format/snacks_format rows from overflowing.
+local function clamp_segs(raw, budget)
+  local used, out = 0, {}
+  for _, s in ipairs(raw) do
+    local text, hl = s[1], s[2]
+    local w = strw(text)
+    if used + w <= budget then
+      out[#out + 1] = s
+      used = used + w
+    else
+      local room = budget - used
+      if room > 1 then
+        out[#out + 1] = { vim.fn.strcharpart(text, 0, room - 1) .. "…", hl }
+      elseif room == 1 then
+        out[#out + 1] = { "…", hl }
+      end
+      break
+    end
+  end
+  return out
+end
+
+function UI:_wrap_segs_for_sel(raw, sel, marked)
+  local block = sel or marked
+  local list_bg = resolve_bg("PickerListBg")
+  local rail_glyph = opt("highlight.rail_glyph", "▌ ")
+  local rail_w     = strw(rail_glyph)
+  -- Clamp content to inner_w minus the rail so wide rows (e.g. a long
+  -- grep/snacks-format line) stop at the right padding instead of bleeding to
+  -- the window edge. Previously only sel/marked rows looked right because
+  -- _paint_sel_block's right mask hid the overflow; plain rows overflowed.
+  raw = clamp_segs(raw, math.max(1, self:_inner_w() - rail_w))
+  local out = {}
+  if block then
+    if sel then
+      out[#out + 1] = { rail_glyph, "PickerSelRail" }
+    else
+      out[#out + 1] = { string.rep(" ", rail_w), "PickerSelBg" }
+    end
+    for _, s in ipairs(raw) do
+      local text, hl = s[1], s[2]
+      if not hl or hl == "" then
+        out[#out + 1] = { text, "PickerSelBg" }
+      else
+        local seg_bg = resolve_bg(hl)
+        if seg_bg and list_bg and seg_bg == list_bg then
+          out[#out + 1] = { text, "PickerSelBg" }
+        elseif seg_bg then
+          out[#out + 1] = { text, hl }
+        else
+          out[#out + 1] = { text, sel_variant(hl) }
+        end
+      end
+    end
+  else
+    out[#out + 1] = { string.rep(" ", rail_w), "PickerListBg" }
+    for _, s in ipairs(raw) do out[#out + 1] = s end
+  end
+  return out
+end
+
+-- iter BG: convert snacks's `(text, extmarks)` output into volt's
+-- `{text, hl}` segment list. snacks positions highlights as byte-offset
+-- extmarks ({col, end_col, hl_group}); we paint a per-byte hl map (later
+-- extmarks — e.g. match highlights — override earlier base hls) and coalesce
+-- contiguous runs. col/end_col are byte offsets and a multibyte char's bytes
+-- all share one hl, so text:sub on byte boundaries never splits a codepoint.
+-- virt_text extmarks (right_align icons in a couple sources) are skipped in
+-- this pass — the formatters we target (tree/lsp_symbol/git_status) emit
+-- their icons as real text with positioned hls.
+local function segs_from_snacks(text, extmarks)
+  local n = #text
+  if n == 0 then return { { " ", nil } } end
+  local hlmap = {}
+  for _, e in ipairs(extmarks or {}) do
+    if e.hl_group and e.col and e.end_col then
+      for b = e.col + 1, math.min(e.end_col, n) do
+        hlmap[b] = e.hl_group
+      end
+    end
+  end
+  local segs, i = {}, 1
+  while i <= n do
+    local hl = hlmap[i]
+    local j = i
+    while j + 1 <= n and hlmap[j + 1] == hl do j = j + 1 end
+    segs[#segs + 1] = { text:sub(i, j), hl }
+    i = j + 1
+  end
+  return segs
+end
+
+function UI:_build_item_row(entry, sel)
+  local item = entry.item
+  local marked = self:is_marked(item)
+  if self.format then
+    local ok, raw = pcall(self.format, item, sel)
+    if ok and type(raw) == "table" then
+      return self:_wrap_segs_for_sel(raw, sel, marked)
+    end
+  end
+  -- iter BG: snacks formatter reuse (tree / lsp_symbol / git_status / ...).
+  if self.snacks_format then
+    local ok_sf, SF = pcall(require, "volt-picker.snacks_format")
+    if ok_sf and SF.available() then
+      local stub = SF.stub_for(self.snacks_format)
+      if stub then
+        local rail_w = strw(opt("highlight.rail_glyph", "▌ "))
+        local width  = math.max(1, self:_inner_w() - rail_w)
+        local r = SF.format(stub, item, width, self.pattern)
+        if r and r.text then
+          return self:_wrap_segs_for_sel(segs_from_snacks(r.text, r.extmarks), sel, marked)
+        end
+      end
+    end
+  end
+  if item.line and item.pos then
+    return self:_build_grep_content_row(entry, sel)
+  end
+  return self:_build_item_content_row(entry, sel)
+end
+
+function UI:_build_list(_buf)
+  local lines = {}
+  local count = self.visible_count
+  local inner_w = self:_inner_w()
+  local pad = { { string.rep(" ", inner_w) } }
+  -- iter AA: selected item's pad rows render with rail + sel-bg fill so
+  -- the highlight reads as one continuous 3-row block. line_hl_group is
+  -- still applied by _apply_sel_bg for hl_eol coverage past the last seg.
+  local rail_glyph = opt("highlight.rail_glyph", "▌ ")
+  local rail_w     = strw(rail_glyph)
+  local sel_pad = {
+    { rail_glyph, "PickerSelRail" },
+    { string.rep(" ", math.max(0, inner_w - rail_w)), "PickerSelBg" },
+  }
+  -- Marked (non-cursor) rows reuse the sel block but have no left rail; their
+  -- pad rows need a sel_bg fill too (a plain `pad` is hl-less and would fall
+  -- through to listbg, hiding the line_hl → only the hl_eol tail would tint).
+  local mark_pad = { { string.rep(" ", inner_w), "PickerSelBg" } }
+  -- iter V: no leading pad row — content flush with top border.
+  for i = self.top, self.top + count - 1 do
+    local entry = self.matched[i]
+    if entry then
+      local is_sel = (i == self.cursor)
+      local p
+      if is_sel then p = sel_pad
+      elseif self:is_marked(entry.item) then p = mark_pad
+      else p = pad end
+      lines[#lines + 1] = p
+      lines[#lines + 1] = self:_build_item_row(entry, is_sel)
+      lines[#lines + 1] = p
+    else
+      lines[#lines + 1] = pad
+      lines[#lines + 1] = pad
+      lines[#lines + 1] = pad
+    end
+  end
+  return lines
+end
+
+-- ─── Selection bg ─────────────────────────────────────────────────────────────
+
+-- Paint the full-block selection highlight on the 3-row block at visible
+-- slot `rel`: line_hl_group=PickerSelBg on all 3 rows (top pad, content,
+-- bottom pad), hl_eol so the bg reaches the inner right edge past the last
+-- segment. The rail (left ▌) and mark (right ▐) are coloured glyphs sitting ON
+-- this block. The leftmost `xpad` column stays background so the rail is the
+-- visual START of the highlight (mirrored on the right by the ▐ marker's
+-- matching xpad-wide trailing pad — see _apply_mark_glyphs).
+function UI:_paint_sel_block(rel)
+  local base = rel * 3
+  local xpad = self.xpad or 1
+  local pad  = string.rep(" ", xpad)
+  -- Right edge: trim the same `xpad` columns the left side reserves, so the
+  -- block has symmetric bg padding on BOTH edges. Without this the cursor
+  -- row's hl_eol bleeds to the window edge and its tail sticks out one column
+  -- past a marked row above/below (whose ▐ already reserves the right pad).
+  local win_w = (self.list_win and api.nvim_win_is_valid(self.list_win))
+    and api.nvim_win_get_width(self.list_win) or nil
+  for r = base, base + 2 do
+    pcall(api.nvim_buf_set_extmark, self.list_buf, self.sel_ns, r, 0, {
+      line_hl_group = "PickerSelBg",
+      hl_eol = true,
+    })
+    pcall(api.nvim_buf_set_extmark, self.list_buf, self.sel_ns, r, 0, {
+      virt_text = { { pad, "PickerListBg" } },
+      virt_text_pos = "overlay",
+      virt_text_win_col = 0,
+      priority = 1000,
+    })
+    if win_w then
+      pcall(api.nvim_buf_set_extmark, self.list_buf, self.sel_ns, r, 0, {
+        virt_text = { { pad, "PickerListBg" } },
+        virt_text_pos = "overlay",
+        virt_text_win_col = win_w - xpad,
+        priority = 1000,
+      })
+    end
+  end
+end
+
+function UI:_apply_sel_bg()
+  if not (self.list_buf and api.nvim_buf_is_valid(self.list_buf)) then return end
+  if not self.sel_ns then return end
+  pcall(api.nvim_buf_clear_namespace, self.list_buf, self.sel_ns, 0, -1)
+  local n = #self.matched
+  if n == 0 then return end
+  local vc = self.visible_count
+  local crel = self.cursor - self.top
+  -- Cursor block.
+  if crel >= 0 and crel < vc then self:_paint_sel_block(crel) end
+  -- Marked rows REUSE the exact same selection block (full-row highlight).
+  -- They're distinguished only by the right ▐ marker (see _apply_mark_glyphs).
+  if next(self.marked) ~= nil then
+    for i = self.top, self.top + vc - 1 do
+      local e = self.matched[i]
+      if e and (i - self.top) ~= crel and self:is_marked(e.item) then
+        self:_paint_sel_block(i - self.top)
+      end
+    end
+  end
+end
+
+-- ─── Mark marker (multi-select) ──────────────────────────────────────────────
+-- Separate pass after _apply_sel_bg. For every visible marked item, paint a
+-- green ▐ on the content row, right_align (pinned to the inner right margin).
+-- It mirrors the left cursor rail ▌ — same glyph size (half-block), same sel
+-- bg (PickerMarkSel ↔ PickerSelRail), opposite edge — so cursor (left) and
+-- marked (right) never crowd. The full-row highlight on marked rows is the
+-- selection block itself, reused in _apply_sel_bg. Own namespace, so it never
+-- disturbs sel-bg extmarks.
+function UI:_apply_mark_glyphs()
+  if not (self.list_buf and api.nvim_buf_is_valid(self.list_buf)) then return end
+  if not self.mark_ns then return end
+  pcall(api.nvim_buf_clear_namespace, self.list_buf, self.mark_ns, 0, -1)
+  if next(self.marked) == nil then return end  -- fast path: nothing marked
+  local glyph = opt("highlight.mark_glyph", "▐")
+  -- Trailing bg pad so the ▐ sits `xpad` columns in from the right edge,
+  -- mirroring the rail's `xpad`-wide left padding (the rail is the highlight's
+  -- visual start; the ▐ is its visual end).
+  local rpad  = string.rep(" ", self.xpad or 1)
+  local count = self.visible_count
+  for i = self.top, self.top + count - 1 do
+    local entry = self.matched[i]
+    if entry and self:is_marked(entry.item) then
+      -- Paint on all 3 rows of the block so the marker is a full-height bar,
+      -- matching the left cursor rail (which is 3 rows tall via sel_pad).
+      local base = (i - self.top) * 3
+      for r = base, base + 2 do
+        pcall(api.nvim_buf_set_extmark, self.list_buf, self.mark_ns, r, 0, {
+          virt_text     = { { glyph, "PickerMarkSel" }, { rpad, "PickerListBg" } },
+          virt_text_pos = "right_align",
+          priority      = 4097,  -- above the sel bg so it stays visible
+        })
+      end
+    end
+  end
+end
+
+-- ─── Scroll bookkeeping ───────────────────────────────────────────────────────
+
+function UI:_recompute_top()
+  local n = #self.matched
+  local vc = self.visible_count
+  if n == 0 then
+    self.top = 1
+    return
+  end
+  local desired = math.max(1, self.cursor - vc + 1)
+  local max_top = math.max(1, n - vc + 1)
+  self.top = clamp(desired, 1, max_top)
+  self.top = math.min(self.top, self.cursor)
+end
+
+-- ─── Redraw ───────────────────────────────────────────────────────────────────
+
+function UI:redraw_input()
+  -- iter T: 3-line buf. Rows = `<pad>/<lead><prompt><pattern>/<pad>`. Content
+  -- on lnum 2 (buf row 1).
+  if not (self.input_buf and api.nvim_buf_is_valid(self.input_buf)) then return end
+  local lead_str = string.rep(" ", self.lead)
+  local content = lead_str .. (self.prompt or "") .. (self.pattern or "")
+  local was_modifiable = vim.bo[self.input_buf].modifiable
+  pcall(function() vim.bo[self.input_buf].modifiable = true end)
+  -- iter V: single-row buf, content flush with top border.
+  pcall(api.nvim_buf_set_lines, self.input_buf, 0, -1, false, { content })
+  pcall(function() vim.bo[self.input_buf].modifiable = was_modifiable end)
+  if self.input_ns then
+    pcall(api.nvim_buf_clear_namespace, self.input_buf, self.input_ns, 0, -1)
+    if (self.prompt or "") ~= "" then
+      -- iter V: prompt extmark on buf row 0 (single-row content).
+      pcall(api.nvim_buf_set_extmark, self.input_buf, self.input_ns, 0, self.lead, {
+        end_col = self.lead + #self.prompt,
+        hl_group = "PickerPrompt",
+      })
+    end
+  end
+end
+
+function UI:redraw_list()
+  if not (self.list_buf and api.nvim_buf_is_valid(self.list_buf)) then return end
+  pcall(volt.redraw, self.list_buf, "list")
+  self:_apply_sel_bg()
+  self:_apply_mark_glyphs()
+end
+
+function UI:redraw()
+  self:redraw_input()
+  self:redraw_list()
+end
+
+-- ─── Public API ───────────────────────────────────────────────────────────────
+
+function UI:set_pattern(text)
+  text = text or ""
+  if text == self.pattern then return end
+  self.pattern = text
+  self:redraw_input()
+  if self.input_win and api.nvim_win_is_valid(self.input_win) then
+    local end_col = self.lead + #(self.prompt or "") + #text
+    -- iter V: content row is lnum 1 (single-row input buf).
+    pcall(api.nvim_win_set_cursor, self.input_win, { 1, end_col })
+  end
+  if self._on_pattern_change then
+    pcall(self._on_pattern_change, text)
+  end
+end
+
+function UI:get_pattern()
+  return self.pattern or ""
+end
+
+function UI:on_pattern_change(cb) self._on_pattern_change = cb end
+
+function UI:set_matched(matched_list)
+  self.matched = matched_list or {}
+  if #self.matched == 0 then
+    self.cursor = 1
+    self.top = 1
+  else
+    self.cursor = clamp(self.cursor, 1, #self.matched)
+    self:_recompute_top()
+  end
+  -- set_matched runs from on_partial (Async coroutine, fast event context).
+  -- nvim_buf_is_valid + most buf APIs error in fast context, so defer ALL
+  -- validity checks + redraw + on_change into a main-loop schedule.
+  if self.list_buf and not self._redraw_pending then
+    self._redraw_pending = true
+    local cb = self._on_change
+    vim.schedule(function()
+      self._redraw_pending = false
+      if self.list_buf and api.nvim_buf_is_valid(self.list_buf) then
+        self:redraw_list()
+      end
+      if cb then pcall(cb, self:get_selected()) end
+    end)
+  end
+end
+
+function UI:set_selected(idx)
+  if #self.matched == 0 then return end
+  self.cursor = clamp(idx or 1, 1, #self.matched)
+  self:_recompute_top()
+  if self.list_buf and api.nvim_buf_is_valid(self.list_buf) then
+    self:redraw_list()
+  end
+  if self._on_change then pcall(self._on_change, self:get_selected()) end
+end
+
+function UI:get_selected()
+  local entry = self.matched[self.cursor]
+  return entry and entry.item or nil
+end
+
+--- iter BL (Task 4): replace the picker title. In this UI the title is
+--- only stored as self.title — it is NOT rendered to any window/buffer
+--- surface inside ui.lua (no nvim_win_set_config({title=...}), no
+--- chrome row carrying self.title). The visible "title" lives in the
+--- status_left pill, which router_adapter composes from breadcrumb +
+--- node.title BEFORE opening the picker. At runtime, the status pills
+--- are updated via UI:set_status({left=...,right=...}).
+---
+--- So set_title here is the state-only half of the contract used by
+--- M.update_session (next iter): the session updater calls set_title to
+--- keep self.title coherent, then calls set_status separately to push
+--- the new breadcrumb/title into the visible left pill.
+---
+--- If a future change adds a self.title-bearing surface (float border
+--- title, dedicated chrome line, etc.), trigger its redraw here.
+function UI:set_title(title)
+  self.title = title
+end
+
+--- iter BL (Task 4): swap the row formatter. Stores the new fn on
+--- self.format so subsequent _build_item_row calls pick it up, and
+--- attempts an immediate list redraw so existing rows re-render with
+--- the new formatter without waiting for a set_matched. The follow-up
+--- set_matched call in M.update_session also triggers redraw_list via
+--- its scheduled callback, so this is belt-and-suspenders for callers
+--- that swap format without re-feeding matched.
+function UI:set_format(fmt)
+  self.format = fmt
+  pcall(function() if self.redraw_list then self:redraw_list() end end)
+end
+
+-- ─── Multi-select mark state (Task 1 / P3) ────────────────────────────────────
+
+-- NOTE: collision-safe only when item.file or item.dir is present (navigator case);
+-- pure-text items from other sources may collide if two items share the same .text.
+local function mark_key(item)
+  if type(item) ~= "table" then return tostring(item) end
+  local base = item.file or item.dir or item.text or tostring(item)
+  -- Position-bearing items (grep matches, buffer lines) repeat the same file
+  -- across many rows; fold line:col into the key so each match marks
+  -- independently. Without this a <Tab> on one grep hit keyed by file alone,
+  -- so is_marked() returned true for every row of that file.
+  if type(item.pos) == "table" then
+    return base .. "\0" .. tostring(item.pos[1]) .. ":" .. tostring(item.pos[2])
+  end
+  return base
+end
+
+function UI:is_marked(item)
+  return item ~= nil and self.marked[mark_key(item)] ~= nil
+end
+
+function UI:toggle_mark(item)
+  item = item or self:get_selected()
+  if item == nil then return end
+  local k = mark_key(item)
+  if self.marked[k] then self.marked[k] = nil else self.marked[k] = item end
+end
+
+--- Returns the stored item tables for all marked entries (order not guaranteed).
+function UI:get_marked()
+  local out = {}
+  for _, it in pairs(self.marked) do out[#out + 1] = it end
+  return out
+end
+
+function UI:clear_marks()
+  self.marked = {}
+end
+
+function UI:move(delta)
+  local n = #self.matched
+  if n == 0 then return end
+  -- iter AE+AF: cursor walks freely inside the viewport; top advances
+  -- only when cursor leaves the visible window. Wrap ONLY at the
+  -- absolute boundaries: ↑ at cursor==1 → wrap to n (top snaps so
+  -- cursor sits at viewport bottom); ↓ at cursor==n → wrap to 1
+  -- (top = 1). Mid-list moves never wrap.
+  local vc = self.visible_count
+  local max_top = math.max(1, n - vc + 1)
+  local new_cursor
+
+  if self.cursor == 1 and delta < 0 then
+    new_cursor = n
+    self.top = max_top
+  elseif self.cursor == n and delta > 0 then
+    new_cursor = 1
+    self.top = 1
+  else
+    new_cursor = clamp(self.cursor + delta, 1, n)
+    if new_cursor == self.cursor then return end
+    if new_cursor < self.top then
+      self.top = new_cursor
+    elseif new_cursor > self.top + vc - 1 then
+      self.top = new_cursor - vc + 1
+    end
+  end
+
+  self.top    = clamp(self.top, 1, max_top)
+  self.cursor = new_cursor
+
+  if self.list_buf and api.nvim_buf_is_valid(self.list_buf) then
+    self:redraw_list()
+  end
+  if self._on_change then pcall(self._on_change, self:get_selected()) end
+end
+
+function UI:scroll(delta)
+  local n = #self.matched
+  if n == 0 then return end
+  self.cursor = clamp(self.cursor + delta, 1, n)
+  self:_recompute_top()
+  if self.list_buf and api.nvim_buf_is_valid(self.list_buf) then
+    self:redraw_list()
+  end
+  if self._on_change then pcall(self._on_change, self:get_selected()) end
+end
+
+function UI:on_select(cb) self._on_select = cb end
+function UI:on_change(cb) self._on_change = cb end
+
+-- ─── Preview ─────────────────────────────────────────────────────────────────
+
+local function _preview_key(item)
+  if not item then return "" end
+  local p = item.pos
+  local pk = p and (tostring(p[1] or "") .. ":" .. tostring(p[2] or "")) or ""
+  -- iter AK: custom items (no .file, no .pos) get a key from item.idx
+  -- or the preview text hash so successive items don't dedup-into the
+  -- previous one.
+  local id = item.file
+  if not id and item.commit then
+    id = "commit:" .. tostring(item.commit)   -- iter BB: git_log items
+  end
+  if not id then
+    id = "custom:" .. tostring(item.idx or item.ring_id or item)
+    if item.preview and item.preview.text then
+      id = id .. "#" .. tostring(#item.preview.text) .. ":" .. (item.preview.text:sub(1, 32))
+    end
+  end
+  return tostring(id) .. "#" .. pk
+end
+
+function UI:_render_preview(item)
+  if not self.preview_enabled then return end
+  if not (self.preview_buf and api.nvim_buf_is_valid(self.preview_buf)) then return end
+  if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then return end
+
+  -- iter AI: preview is read-only. Lift `modifiable` only briefly to swap
+  -- content, then lock + flag readonly + nomodified so any input attempt
+  -- gets the standard E21 error. `nofile` already keeps it out of save
+  -- prompts but doesn't prevent edits.
+  local function with_writable(fn)
+    pcall(function() vim.bo[self.preview_buf].modifiable = true end)
+    pcall(function() vim.bo[self.preview_buf].readonly   = false end)
+    pcall(fn)
+    pcall(function() vim.bo[self.preview_buf].modifiable = false end)
+    pcall(function() vim.bo[self.preview_buf].readonly   = true end)
+    pcall(function() vim.bo[self.preview_buf].modified   = false end)
+  end
+
+  -- iter AK/AZ: item-driven preview. When ui.preview_src == "item" OR
+  -- the item itself carries a snacks-style preview table (e.g. git_log,
+  -- diff, commit, lsp_symbols pre-rendered preview), use item.preview =
+  -- { text, ft } instead of treating item.file as a path. Without
+  -- this fallback, snacks sources that ship their own preview text
+  -- (git/diff/lsp/diagnostics/notifications/etc.) show nothing under
+  -- volt because most don't carry a .file field.
+  local function as_item_preview(it)
+    if not it then return nil end
+    local p = it.preview
+    if type(p) ~= "table" then return nil end
+    if type(p.text) ~= "string" then return nil end
+    return p
+  end
+  local item_preview = (self.preview_src == "item" and item and item.preview)
+                       or as_item_preview(item)
+  -- iter BB: git commit items (git_log / git_log_file / bcommits) carry
+  -- item.commit + item.cwd but no readable .file. Render `git show
+  -- <commit>` lazily (diff ft) instead of trying to readfile the commit
+  -- subject line.
+  local is_commit = item and item.commit and item.commit ~= "" and not item_preview
+  -- iter BG: buffer-backed items (lines source, and any item carrying a
+  -- live bufnr but no on-disk file) preview by reading the buffer directly.
+  local src_buf = item and item.buf
+  local has_buf = type(src_buf) == "number" and api.nvim_buf_is_valid(src_buf)
+                  and api.nvim_buf_is_loaded(src_buf)
+  -- iter BG: router preview fn (dir_peek / node_peek) — directory items
+  -- (item.dir/path) + router-layer menu items (item.target_node).
+  local has_fn = self.preview_fn ~= nil and item ~= nil
+  if not item or (not item.file and not item_preview and not is_commit
+                  and not has_buf and not has_fn) then
+    with_writable(function()
+      api.nvim_buf_set_lines(self.preview_buf, 0, -1, false, {})
+    end)
+    self._preview_last_key = nil
+    return
+  end
+
+  local key = _preview_key(item)
+  if key == self._preview_last_key then return end
+  self._preview_last_key = key
+
+  -- iter BG: delegate to the router preview fn through a ctx bridge. It
+  -- writes via ctx.preview:{reset,set_lines,highlight} (sync or async, e.g.
+  -- dir_peek's vim.system). Reuses router's caching + eza/tree rendering.
+  if has_fn then
+    self._fancy_rendered = nil
+    if self._diff_ns then
+      pcall(api.nvim_buf_clear_namespace, self.preview_buf, self._diff_ns, 0, -1)
+    end
+    local pv = {
+      reset = function()
+        with_writable(function()
+          if self.preview_buf and api.nvim_buf_is_valid(self.preview_buf) then
+            api.nvim_buf_set_lines(self.preview_buf, 0, -1, false, {})
+          end
+        end)
+      end,
+      set_lines = function(_, lines)
+        with_writable(function()
+          if self.preview_buf and api.nvim_buf_is_valid(self.preview_buf) then
+            api.nvim_buf_set_lines(self.preview_buf, 0, -1, false, lines or {})
+          end
+        end)
+      end,
+      highlight = function(_, o)
+        if o and o.ft and self.preview_buf and api.nvim_buf_is_valid(self.preview_buf) then
+          pcall(function() vim.bo[self.preview_buf].filetype = o.ft end)
+          -- iter AG: poke render-markdown (and other attach-on-event overlay
+          -- plugins) to re-render. set_lines on an unfocused buffer doesn't
+          -- fire TextChanged, and the FileType attach is one-shot — so
+          -- moving between items (e.g. node_peek markdown summaries) would
+          -- otherwise leave only the FIRST item rendered. BufWinEnter is in
+          -- render-markdown's update list; firing it forces a fresh render.
+          pcall(api.nvim_exec_autocmds, "BufWinEnter", { buffer = self.preview_buf })
+        end
+      end,
+    }
+    -- buf: lets a router preview fn (dir_peek) paint devicon virt_text
+    -- extmarks directly, matching snacks's directory previewer.
+    pcall(self.preview_fn, { item = item, preview = pv, buf = self.preview_buf })
+    return
+  end
+
+  local lines, ft
+  if item_preview then
+    local txt = item_preview.text or ""
+    lines = vim.split(txt, "\n", { plain = true })
+    ft    = item_preview.ft
+  elseif is_commit then
+    -- iter BC: mirror snacks's git_show previewer — `git --no-pager show
+    -- <commit> [-- pathspec]`, no extra --stat (git show's default is
+    -- the full patch). pathspec scopes to item.files / item.file for
+    -- bcommits / git_log_file. ft=git matches snacks's "syntax" style.
+    local cwd = item.cwd or vim.fn.getcwd()
+    local cmd = { "git", "-C", cwd, "--no-pager", "show", item.commit }
+    local pathspec = item.files or item.file
+    if type(pathspec) == "string" then pathspec = { pathspec } end
+    if type(pathspec) == "table" and #pathspec > 0 then
+      cmd[#cmd + 1] = "--"
+      for _, p in ipairs(pathspec) do cmd[#cmd + 1] = p end
+    end
+    local out = vim.fn.systemlist(cmd)
+    if vim.v.shell_error ~= 0 or type(out) ~= "table" or #out == 0 then
+      lines = { "[git show failed for " .. tostring(item.commit) .. "]" }
+    else
+      lines = out
+    end
+    ft = "git"
+
+    -- iter BD: render via snacks's fancy-diff module (the exact renderer
+    -- snacks's "fancy" diff.style uses — syntax-highlighted hunks +
+    -- line-number gutters), so volt's git preview matches snacks.
+    -- Falls back to plain ft=git text when the module is unavailable.
+    if #out > 0 and not out[1]:match("^%[git show failed") then
+      local dok, diff = pcall(require, "snacks.picker.util.diff")
+      if dok and type(diff) == "table" and type(diff.render) == "function" then
+        if not self._diff_ns then
+          self._diff_ns = api.nvim_create_namespace("picker_ui_diff")
+        end
+        local rok = false
+        with_writable(function()
+          pcall(api.nvim_buf_clear_namespace, self.preview_buf, self._diff_ns, 0, -1)
+          rok = pcall(diff.render, self.preview_buf, self._diff_ns, out, {})
+        end)
+        if rok then
+          -- diff.render wrote lines + extmarks itself; skip the generic
+          -- set_lines + ft/treesitter path below.
+          self._fancy_rendered = true
+        end
+      end
+    end
+  elseif not item.file and has_buf then
+    -- iter BG: buffer-backed item (lines source). Read straight from the
+    -- live buffer and inherit its filetype for syntax highlighting.
+    local ok, buf_lines = pcall(api.nvim_buf_get_lines, src_buf, 0, -1, false)
+    lines = (ok and type(buf_lines) == "table") and buf_lines or { "[unreadable buffer]" }
+    local bft = vim.bo[src_buf] and vim.bo[src_buf].filetype
+    if bft and bft ~= "" then ft = bft end
+  else
+    -- iter BD: read enough lines to cover the target position. The old
+    -- hard cap of 200 hid symbols / matches past line 200. Cap to
+    -- max(2000, target+200) so deep symbols are visible without slurping
+    -- arbitrarily huge files.
+    local cap = 2000
+    if item.pos and type(item.pos[1]) == "number" then
+      cap = math.max(cap, item.pos[1] + 200)
+    end
+    local ok, file_lines = pcall(vim.fn.readfile, item.file, "", cap)
+    if not ok or type(file_lines) ~= "table" then
+      lines = { "[unreadable: " .. tostring(item.file) .. "]" }
+    else
+      lines = file_lines
+    end
+  end
+
+  -- iter BD: clear any stale fancy-diff extmarks from a previous commit
+  -- preview when this render isn't itself a fancy diff.
+  if self._diff_ns and not self._fancy_rendered then
+    pcall(api.nvim_buf_clear_namespace, self.preview_buf, self._diff_ns, 0, -1)
+  end
+
+  -- skip generic text rendering when the fancy-diff module already
+  -- painted the buffer (lines + highlight extmarks).
+  if not self._fancy_rendered then
+    pcall(vim.treesitter.stop, self.preview_buf)
+    with_writable(function()
+      -- Binary / non-text files: readfile yields bytes with embedded NUL or
+      -- newlines that nvim_buf_set_lines REJECTS ("item contains newlines").
+      -- Previously that error was swallowed (with_writable's pcall) and the
+      -- preview kept the PREVIOUS file's content — a stale preview when
+      -- navigating onto a PNG/binary. Fall back to a placeholder so the
+      -- preview always reflects the current item.
+      local set_ok = pcall(api.nvim_buf_set_lines, self.preview_buf, 0, -1, false, lines)
+      if not set_ok then
+        ft = nil
+        pcall(api.nvim_buf_set_lines, self.preview_buf, 0, -1, false,
+          { "[binary or non-text file — no preview]", tostring(item.file) })
+      end
+    end)
+
+    if not ft and item.file then
+      local ft_ok, m = pcall(vim.filetype.match, { filename = item.file })
+      if ft_ok then ft = m end
+    end
+    if ft and ft ~= "" then
+      pcall(function() vim.bo[self.preview_buf].filetype = ft end)
+      local lang = ft
+      if vim.treesitter and vim.treesitter.language and vim.treesitter.language.get_lang then
+        local lang_ok, l = pcall(vim.treesitter.language.get_lang, ft)
+        if lang_ok and l then lang = l end
+      end
+      local ts_ok = lang and pcall(vim.treesitter.start, self.preview_buf, lang) or false
+      if not ts_ok then
+        pcall(function() vim.bo[self.preview_buf].syntax = ft end)
+      end
+    end
+  end
+  self._fancy_rendered = nil
+
+  -- iter AG: poke render-markdown (and any other attached overlay plugin)
+  -- to re-render. Content swap via nvim_buf_set_lines on an UNFOCUSED
+  -- buffer doesn't fire TextChanged, and FileType attach is one-shot —
+  -- subsequent switches between markdown files leave the prior file's
+  -- extmarks stranded. BufWinEnter is in render-markdown's update event
+  -- list, so firing it forces a fresh render against current content.
+  pcall(api.nvim_exec_autocmds, "BufWinEnter", { buffer = self.preview_buf })
+
+  -- iter BC: target-line highlight. For file+pos items (lsp_symbols,
+  -- grep, diagnostics, definitions, …) draw a CursorLine-style band on
+  -- the target row so the user can locate the match in the preview,
+  -- not just rely on the unfocused cursor. Cleared + repainted each
+  -- render via a dedicated namespace.
+  if not self._preview_hl_ns then
+    self._preview_hl_ns = api.nvim_create_namespace("picker_ui_preview_hl")
+  end
+  pcall(api.nvim_buf_clear_namespace, self.preview_buf, self._preview_hl_ns, 0, -1)
+
+  if item.pos and self.preview_win and api.nvim_win_is_valid(self.preview_win) then
+    local lnum = item.pos[1] or 1
+    local cnum = math.max(0, item.pos[2] or 0)
+    pcall(api.nvim_win_set_cursor, self.preview_win, { lnum, cnum })
+    pcall(api.nvim_win_call, self.preview_win, function() vim.cmd("normal! zz") end)
+    -- Band on the target line (0-indexed row = lnum - 1).
+    pcall(api.nvim_buf_set_extmark, self.preview_buf, self._preview_hl_ns,
+      math.max(0, lnum - 1), 0, {
+        line_hl_group = "PickerPreviewTarget",
+        hl_eol = true,
+      })
+  end
+end
+
+function UI:set_preview(item)
+  if not self.preview_enabled then return end
+  if item and _preview_key(item) == self._preview_last_key then
+    self._preview_pending_item = nil
+    return
+  end
+  self._preview_pending_item = item
+  vim.defer_fn(function()
+    local pending = self._preview_pending_item
+    if pending ~= item then return end
+    self._preview_pending_item = nil
+    self:_render_preview(item)
+  end, 30)
+end
+
+-- ─── Lifecycle ────────────────────────────────────────────────────────────────
+
+function UI:_install_keymaps()
+  -- All keymaps live on the input buf (the focused buf). They never need to
+  -- target the list/preview bufs because those wins never receive cursor.
+  --
+  -- iter BL: base keymaps installed here (navigation, Esc, CR, Tab, …) are
+  -- intentionally NOT tracked in self._installed_keys. That tracking set is
+  -- owned exclusively by UI:update_keymaps() and covers only the per-node
+  -- ACTION keys it swaps on each session update. If base keys were tracked
+  -- here, update_keymaps would unbind them when re-installing action keys,
+  -- breaking Esc/CR/Tab/… after every router nav transition.
+  local map_opts = { buffer = self.input_buf, nowait = true, silent = true }
+  local function map(modes, lhs, rhs)
+    vim.keymap.set(modes, lhs, rhs, map_opts)
+  end
+
+  map({ "i", "n" }, "<Down>",  function() self:move(1) end)
+  map({ "i", "n" }, "<Up>",    function() self:move(-1) end)
+  map({ "i", "n" }, "<C-j>",   function() self:move(1) end)
+  map({ "i", "n" }, "<C-k>",   function() self:move(-1) end)
+
+  -- iter P3/Task 2: multi-select toggle + move (<Tab> down, <S-Tab> up).
+  map({ "i", "n" }, "<Tab>",   function() self:toggle_mark(); self:move(1) end)
+  map({ "i", "n" }, "<S-Tab>", function() self:toggle_mark(); self:move(-1) end)
+  map({ "i", "n" }, "<C-d>",   function() self:scroll(self.visible_count) end)
+  map({ "i", "n" }, "<C-u>",   function() self:scroll(-self.visible_count) end)
+
+  -- iter AJ: scroll preview without leaving input focus.
+  local function scroll_preview(motion)
+    if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then return end
+    pcall(api.nvim_win_call, self.preview_win, function()
+      vim.cmd("normal! " .. motion)
+    end)
+  end
+  map({ "i", "n" }, "<C-f>",   function() scroll_preview("\6") end)  -- <C-f>
+  map({ "i", "n" }, "<C-b>",   function() scroll_preview("\2") end)  -- <C-b>
+
+  map("n", "j", function() self:move(1) end)
+  map("n", "k", function() self:move(-1) end)
+
+  map({ "i", "n" }, "<CR>", function()
+    local item = self:get_selected()
+    if item and self._on_select then
+      pcall(self._on_select, item)
+    end
+  end)
+
+  -- Insert-mode <Esc> drops to NORMAL mode (for quick motion / deletion in
+  -- the query) instead of closing. Normal-mode <Esc> / q close the picker.
+  -- <C-c> force-closes from any mode.
+  map("i", "<Esc>", function() vim.cmd("stopinsert") end)
+  map("n", "<Esc>", function() self:close() end)
+  map("n", "q", function() self:close() end)
+  map({ "i", "n" }, "<C-c>", function() self:close() end)
+end
+
+--- iter BL: re-installable keymap binding for in-place picker refresh.
+--- Unbinds previously-installed ACTION keys on self.input_buf (tracked in
+--- self._installed_keys) and installs the new spec. Base navigation keys
+--- (Esc/CR/Tab/j/k/…) bound by UI:_install_keymaps are NOT tracked and
+--- are NEVER touched here — they persist for the lifetime of the picker.
+--- The opts shape mirrors what M.open passes as opts.actions: a flat
+--- `{ ["<key>"] = fn, ... }` OR `{ ["<key>"] = { fn, mode = ..., desc = ... } }`.
+function UI:update_keymaps(keys)
+  if not self.input_buf or not api.nvim_buf_is_valid(self.input_buf) then
+    return
+  end
+  if self._installed_keys then
+    for k, _ in pairs(self._installed_keys) do
+      for _, mode in ipairs({ "i", "n" }) do
+        pcall(vim.keymap.del, mode, k, { buffer = self.input_buf })
+      end
+    end
+  end
+  self._installed_keys = {}
+  for k, spec in pairs(keys or {}) do
+    local fn = (type(spec) == "function") and spec
+            or (type(spec) == "table" and type(spec[1]) == "function" and spec[1])
+    if fn then
+      local mode = (type(spec) == "table" and spec.mode) or { "i", "n" }
+      local desc = type(spec) == "table" and spec.desc or nil
+      vim.keymap.set(mode, k, fn,
+        { buffer = self.input_buf, nowait = true, silent = true, desc = desc })
+      self._installed_keys[k] = true
+    end
+  end
+end
+
+function UI:_install_input_autocmds()
+  -- iter V: TextChangedI fires on edits to buf row 0 (lnum 1 — single-row
+  -- input buf, no pad rows).
+  -- Fires on insert-mode typing (TextChangedI) AND normal-mode edits
+  -- (TextChanged: x / dw / p / etc. while the query box is in normal mode).
+  api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
+    buffer = self.input_buf,
+    callback = function()
+      if not (self.input_buf and api.nvim_buf_is_valid(self.input_buf)) then return end
+      local line = api.nvim_buf_get_lines(self.input_buf, 0, 1, false)[1] or ""
+      local prefix = string.rep(" ", self.lead) .. (self.prompt or "")
+      local pat
+      if line:sub(1, #prefix) == prefix then
+        pat = line:sub(#prefix + 1)
+      else
+        -- user smashed through prefix; restore via redraw_input.
+        pat = self.pattern or ""
+        self:redraw_input()
+      end
+      if pat == self.pattern then return end
+      self.pattern = pat
+      -- Refresh prompt extmark (now on buf row 0).
+      if self.input_ns then
+        pcall(api.nvim_buf_clear_namespace, self.input_buf, self.input_ns, 0, -1)
+        if (self.prompt or "") ~= "" then
+          pcall(api.nvim_buf_set_extmark, self.input_buf, self.input_ns, 0, self.lead, {
+            end_col = self.lead + #self.prompt,
+            hl_group = "PickerPrompt",
+          })
+        end
+      end
+      -- Coalesce: rapid typing must not stack one schedule-per-keystroke,
+      -- each of which would synchronously call matcher:run → inner:init
+      -- (~1-2ms regex compile). Keep only one pending flush; latest
+      -- pattern wins. Drops 10-key burst from ~20ms blocking to ~2ms.
+      if self._on_pattern_change then
+        self._pending_pattern = pat
+        if not self._pattern_flush_pending then
+          self._pattern_flush_pending = true
+          local cb = self._on_pattern_change
+          vim.schedule(function()
+            self._pattern_flush_pending = false
+            if self._on_pattern_change == cb then
+              pcall(cb, self._pending_pattern)
+            end
+          end)
+        end
+      end
+    end,
+  })
+
+  -- iter V: cursor pin to lnum 1 (single-row input buf, no pad rows).
+  local function pin_cursor()
+    if not (self.input_buf and api.nvim_buf_is_valid(self.input_buf)) then return end
+    if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then return end
+    local pos = api.nvim_win_get_cursor(self.input_win)
+    local min_col = self.lead + #(self.prompt or "")
+    if pos[1] ~= 1 then
+      local line0 = api.nvim_buf_get_lines(self.input_buf, 0, 1, false)[1] or ""
+      pcall(api.nvim_win_set_cursor, self.input_win, { 1, math.max(min_col, #line0) })
+      return
+    end
+    if pos[2] < min_col then
+      pcall(api.nvim_win_set_cursor, self.input_win, { 1, min_col })
+    end
+  end
+  api.nvim_create_autocmd("CursorMovedI", { buffer = self.input_buf, callback = pin_cursor })
+  api.nvim_create_autocmd("CursorMoved",  { buffer = self.input_buf, callback = pin_cursor })
+
+  -- iter AJ: focus guard. If the user clicks / <C-w>w into the list or
+  -- preview, neovim will scroll/redraw those windows under j/k and the
+  -- left half visually shifts. The picker is an input-only UI: focus
+  -- belongs on input_win. Snap back whenever focus lands elsewhere.
+  api.nvim_create_autocmd("WinEnter", {
+    callback = function()
+      local cur = api.nvim_get_current_win()
+      if cur == self.list_win or cur == self.preview_win then
+        if self.input_win and api.nvim_win_is_valid(self.input_win) then
+          pcall(api.nvim_set_current_win, self.input_win)
+        end
+      end
+    end,
+  })
+end
+
+--- Internal: create the preview buf+win and apply the standard preview
+--- option set (wo/bo: bufhidden, modifiable, readonly, winhl, wrap,
+--- linebreak, breakindent, number, numberwidth). Used by both UI:open()
+--- and UI:reconcile() so the two creation paths can't drift.
+--- Returns (buf, win).
+function UI:_create_preview_win(width, row, col, height)
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden  = "wipe"
+  -- iter AI: read-only preview. modifiable=false + readonly=true gives
+  -- the standard E21 / E212 messages on edit attempts. _render_preview
+  -- lifts these only while swapping content.
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].readonly   = true
+  local win = api.nvim_open_win(buf, false, {
+    relative  = "editor",
+    row       = row,
+    col       = col,
+    width     = width,
+    height    = height,
+    style     = "minimal",
+    border    = self.border,
+  })
+  pcall(function()
+    -- SignColumn mapped to the preview bg so the xpad-wide gutter below reads
+    -- as seamless padding, not a differently-coloured stripe.
+    vim.wo[win].winhl =
+      "Normal:PickerPreviewBg,FloatBorder:PickerPreviewBorder,SignColumn:PickerPreviewBg"
+  end)
+  -- Left padding to match the list's `xpad` inset (content shouldn't sit flush
+  -- against the border). A fixed sign column is a blank, bg-coloured gutter.
+  pcall(function() vim.wo[win].signcolumn = "yes:" .. tostring(self.xpad or 1) end)
+  -- iter AC: wrap on. Long lines in source files (URLs, JSON, prose)
+  -- are unreadable when truncated to the preview pane width; wrap
+  -- lets the user see the full content without horizontal scroll.
+  pcall(function()
+    vim.wo[win].wrap = true
+    vim.wo[win].linebreak = true   -- break at word boundary
+    vim.wo[win].breakindent = true -- continuation aligns
+  end)
+  -- iter T: line numbers in preview gutter. Overrides style="minimal" default.
+  pcall(function()
+    vim.wo[win].number = true
+    vim.wo[win].numberwidth = 4
+  end)
+  return buf, win
+end
+
+function UI:open()
+  if self.input_win and api.nvim_win_is_valid(self.input_win) then return end
+
+  -- ── Bufs ──
+  self.input_buf = api.nvim_create_buf(false, true)
+  self.list_buf  = api.nvim_create_buf(false, true)
+  vim.bo[self.input_buf].bufhidden = "wipe"
+  vim.bo[self.list_buf].bufhidden  = "wipe"
+
+  self.volt_ns  = api.nvim_create_namespace("picker_ui_volt")
+  self.sel_ns   = api.nvim_create_namespace("picker_ui_sel")
+  self.input_ns = api.nvim_create_namespace("picker_ui_input")
+  self.mark_ns  = api.nvim_create_namespace("picker_ui_mark")
+
+  -- ── Pre-fill list buf with empty rows (N*3, iter V — no lead pad) ──
+  local total_rows = self.visible_count * 3
+  do
+    local empty = {}
+    for _ = 1, total_rows do empty[#empty + 1] = "" end
+    api.nvim_buf_set_lines(self.list_buf, 0, -1, false, empty)
+  end
+
+  -- ── Geometry (iter W — no pane labels) ──
+  --   row origin_r        : input top border
+  --   row origin_r + 1    : input content (single row, flush to both borders)
+  --   row origin_r + 2    : input bottom border
+  --   row origin_r + 3    : vertical gap (1 row)
+  --   row origin_r + 4    : list top border
+  --   row origin_r + 5    : list content start (items, no lead pad)
+  -- Preview top border at origin_r, content from origin_r+1.
+  local W, H = self.total_width, self.height
+  -- iter AB: center against usable_lines (excludes cmdline + statusline)
+  -- so visible top/bottom padding to the editable area is symmetric.
+  local statusline_rows = (vim.o.laststatus > 0) and 1 or 0
+  local cmd_rows        = math.max(1, vim.o.cmdheight or 1)
+  local usable_lines    = math.max(12, vim.o.lines - cmd_rows - statusline_rows)
+  local origin_r = math.max(0, math.floor((usable_lines - H) / 2))
+  local origin_c = math.max(0, math.floor((vim.o.columns - W) / 2))
+  local left_w  = self.left_w
+  local right_w = self.right_w
+
+  local list_float_h = math.max(1, H - 6)        -- list_content only, no pad
+  local input_float_row = origin_r + 1
+  local list_float_row  = origin_r + 5
+  local preview_float_row = origin_r + 1
+  local preview_float_col = origin_c + left_w + 4
+  local preview_content_h = math.max(1, H - 2)   -- top border + content + bot border = H visible
+
+  -- ── Input float ──
+  self.input_win = api.nvim_open_win(self.input_buf, true, {
+    relative  = "editor",
+    row       = input_float_row,
+    col       = origin_c,
+    width     = left_w,
+    height    = 1,  -- iter V/W: 1 row (content only, no inner pad)
+    style     = "minimal",
+    border    = self.border,
+  })
+  pcall(function()
+    vim.wo[self.input_win].winhl = "Normal:PickerInputBg,FloatBorder:PickerInputBorder"
+  end)
+  pcall(function() vim.wo[self.input_win].wrap = false end)
+  pcall(function() vim.wo[self.input_win].cursorline = false end)
+
+  -- ── List float ──
+  self.list_win = api.nvim_open_win(self.list_buf, false, {
+    relative  = "editor",
+    row       = list_float_row,
+    col       = origin_c,
+    width     = left_w,
+    height    = list_float_h,
+    style     = "minimal",
+    border    = self.border,
+  })
+  pcall(function()
+    vim.wo[self.list_win].winhl = "Normal:PickerListBg,FloatBorder:PickerListBorder"
+  end)
+  pcall(function() vim.wo[self.list_win].wrap = false end)
+  pcall(function() vim.wo[self.list_win].cursorline = false end)
+
+  -- ── Preview float ──
+  if self.preview_enabled then
+    self.preview_buf, self.preview_win =
+      self:_create_preview_win(right_w, preview_float_row, preview_float_col, preview_content_h)
+  end
+
+  -- ── volt section on list buf (single section, starts at row 0) ──
+  local layout = {
+    { name = "list", lines = function(b) return self:_build_list(b) end },
+  }
+  volt.gen_data({ { buf = self.list_buf, ns = self.volt_ns, layout = layout, xpad = self.xpad } })
+  volt.run(self.list_buf, {
+    h = total_rows,
+    w = left_w,
+    custom_empty_lines = function()
+      -- Don't reset; we laid empty lines above.
+    end,
+  })
+
+  -- ── Back-compat aliases (for harnesses + WinClosed in init.lua) ──
+  self.win = self.input_win
+  self.buf = self.list_buf
+
+  -- ── Initial paint of input row + sel bg ──
+  pcall(function() vim.bo[self.input_buf].modifiable = true end)
+  self:redraw_input()
+  self:_apply_sel_bg()
+
+  -- iter AP: status bar (statusline-style). Opens above (or below)
+  -- the picker frame when opts.status is provided at construction.
+  if type(self._status_initial) == "table" then
+    self:_open_status_bar()
+    self:set_status(self._status_initial)
+  end
+
+  self:_install_keymaps()
+  self:_install_input_autocmds()
+
+  -- ── Cursor & insert mode on input float (lnum 1 — single content row) ──
+  local init_col = self.lead + #(self.prompt or "")
+  pcall(vim.cmd, "startinsert")
+  pcall(api.nvim_win_set_cursor, self.input_win, { 1, init_col })
+  vim.schedule(function()
+    if self.input_win and api.nvim_win_is_valid(self.input_win) then
+      pcall(api.nvim_set_current_win, self.input_win)
+      pcall(vim.cmd, "startinsert")
+      pcall(api.nvim_win_set_cursor, self.input_win, { 1, init_col })
+    end
+  end)
+end
+
+-- ─── Chip bar (iter AO) ─────────────────────────────────────────────────────
+
+local function border_thickness(border)
+  if border == nil or border == "none" or border == "" or border == "shadow" then
+    return 0
+  end
+  return 1  -- single / double / rounded / solid / table
+end
+
+-- iter AP/AQ/AR: status bar geometry. Two independent 1-row floats:
+--   left  — above the input/list column
+--   right — above the preview column (symmetry with the right pane);
+--           when preview is disabled, omitted.
+-- A 1-row gap between the bar and the picker's outer frame gives a
+-- detached "floating tag" feel rather than glued to the border.
+local STATUS_GAP = 1
+
+local function status_row(self)
+  if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then return nil end
+  local in_cfg = api.nvim_win_get_config(self.input_win)
+  local in_pos = api.nvim_win_get_position(self.input_win)
+  local pos    = self.status_position or "top"
+  if pos == "bottom" then
+    local bottom_win  = self.preview_win or self.list_win or self.input_win
+    if not (bottom_win and api.nvim_win_is_valid(bottom_win)) then return nil end
+    local cfg = api.nvim_win_get_config(bottom_win)
+    local p   = api.nvim_win_get_position(bottom_win)
+    local row = p[1] + cfg.height + border_thickness(cfg.border) + STATUS_GAP
+    if row >= vim.o.lines then row = math.max(0, vim.o.lines - 1) end
+    return row
+  end
+  return math.max(in_pos[1] - 1 - STATUS_GAP, 0)
+end
+
+local function side_geometry(self, side)
+  local row = status_row(self)
+  if not row then return nil end
+  local target
+  if side == "right" and self.preview_win and api.nvim_win_is_valid(self.preview_win) then
+    target = self.preview_win
+  else
+    target = self.input_win
+  end
+  if not (target and api.nvim_win_is_valid(target)) then return nil end
+  local cfg = api.nvim_win_get_config(target)
+  local pos = api.nvim_win_get_position(target)
+  local pad = border_thickness(cfg.border) * 2
+  return { row = row, col = pos[2], width = (cfg.width or 1) + pad }
+end
+
+local function open_side_win(self, side)
+  local g = side_geometry(self, side)
+  if not g then return nil, nil, nil end
+  local buf = api.nvim_create_buf(false, true)
+  api.nvim_buf_set_lines(buf, 0, -1, false, { "" })
+  vim.bo[buf].bufhidden = "wipe"
+  local ns = api.nvim_create_namespace("picker_ui_status_" .. side)
+  local in_cfg = api.nvim_win_get_config(self.input_win)
+  local ok, win = pcall(api.nvim_open_win, buf, false, {
+    relative  = "editor",
+    row       = g.row,
+    col       = g.col,
+    width     = g.width,
+    height    = 1,
+    style     = "minimal",
+    border    = "none",
+    focusable = false,
+    zindex    = (in_cfg.zindex or 50) + 1,
+    noautocmd = true,
+  })
+  if not ok then
+    pcall(api.nvim_buf_delete, buf, { force = true })
+    return nil, nil, nil
+  end
+  pcall(function()
+    vim.wo[win].winhl = "Normal:PickerStatusBar,EndOfBuffer:PickerStatusBar"
+  end)
+  return win, buf, ns
+end
+
+function UI:_open_status_bar()
+  if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then return end
+  if self.status_left_win and api.nvim_win_is_valid(self.status_left_win) then return end
+  self.status_left_win,  self.status_left_buf,  self.status_left_ns  = open_side_win(self, "left")
+  if self.preview_enabled then
+    self.status_right_win, self.status_right_buf, self.status_right_ns = open_side_win(self, "right")
+  end
+end
+
+function UI:_close_status_bar()
+  for _, side in ipairs({ "left", "right" }) do
+    local w = self["status_" .. side .. "_win"]
+    local b = self["status_" .. side .. "_buf"]
+    if w and api.nvim_win_is_valid(w) then pcall(api.nvim_win_close, w, true) end
+    if b and api.nvim_buf_is_valid(b) then pcall(api.nvim_buf_delete, b, { force = true }) end
+    self["status_" .. side .. "_win"] = nil
+    self["status_" .. side .. "_buf"] = nil
+    self["status_" .. side .. "_ns"]  = nil
+  end
+end
+
+-- iter BR (chip B): a chip's source family → the icon's semantic hue group.
+-- Colour rides the glyph only (label stays neutral). The `kind` token is set
+-- by router.footer.crumb_kind; unknown / nil falls back to the nav family.
+local KIND_ICON_HL = {
+  search     = "PickerChipSearch",
+  git        = "PickerChipGit",
+  lsp        = "PickerChipLsp",
+  diagnostic = "PickerChipDiag",
+  nav        = "PickerChipNav",
+  alt        = "PickerChipAlt",
+}
+local function icon_hl_for(kind)
+  return KIND_ICON_HL[kind or ""] or "PickerChipNav"
+end
+
+-- iter AR/BR: render a list of pills into one side of the bar. `pills` is
+-- an array of seg specs (string or chip dict). Each pill renders as
+-- 2-cell-padded segments; a transparent 1-cell gap separates adjacent pills.
+-- The icon glyph carries a semantic hue (layered under the pill bg so it
+-- keeps the surface); the label stays neutral.
+-- align ∈ "left" (default) | "right" — where the pills sit in the side window.
+-- emphasis = true (breadcrumb, chip D): the LAST pill is "current" (raised
+-- surface via `hl_group`), earlier crumbs recede to PickerStatusDim (no bg).
+-- emphasis = false (cwd): every pill uses `hl_group` as its surface.
+-- Truncates / drops the LEFTMOST pill when the row overflows.
+local function render_pills(buf, ns, win, pills, hl_group, align, emphasis)
+  if not (buf and api.nvim_buf_is_valid(buf)) then return end
+  pcall(api.nvim_buf_clear_namespace, buf, ns, 0, -1)
+  if not pills or #pills == 0 then return end
+
+  local width = win and api.nvim_win_get_config(win).width or 0
+  local PAD   = 2                    -- cells of bg pad each side of a pill
+
+  -- Normalize to { icon, text, kind } records.
+  local items = {}
+  for _, p in ipairs(pills) do
+    local icon, text, kind = "", "", nil
+    if type(p) == "string" then
+      text = p
+    elseif type(p) == "table" then
+      icon = (p.icon and p.icon ~= "") and p.icon or ""
+      local parts = {}
+      if p.label and p.label ~= "" then parts[#parts + 1] = p.label end
+      if p.value and p.value ~= "" then parts[#parts + 1] = p.value end
+      text = table.concat(parts, " ")
+      kind = p.kind
+    end
+    if icon ~= "" or text ~= "" then
+      items[#items + 1] = { icon = icon, text = text, kind = kind }
+    end
+  end
+  if #items == 0 then return end
+
+  local function pill_w(it)
+    return PAD + strw(it.icon) + (it.icon ~= "" and 1 or 0) + strw(it.text) + PAD
+  end
+
+  -- Total content width = pills + (n-1) single-cell gaps.
+  local content_w = 0
+  for i, it in ipairs(items) do
+    content_w = content_w + pill_w(it)
+    if i > 1 then content_w = content_w + 1 end
+  end
+
+  -- Overflow: drop pills from the LEFT (oldest crumb) until we fit, or
+  -- ellipsize the single remaining one's text.
+  while content_w > width and #items > 1 do
+    content_w = content_w - (pill_w(items[1]) + 1)
+    table.remove(items, 1)
+  end
+  if content_w > width and #items == 1 then
+    local it = items[1]
+    local budget = width - PAD - strw(it.icon) - (it.icon ~= "" and 1 or 0) - PAD - 1
+    if budget < 2 then
+      return  -- nothing sensible fits
+    end
+    it.text = "…" .. it.text:sub(-budget + 1)
+    content_w = pill_w(it)
+  end
+
+  local active = emphasis and #items or nil  -- last pill is "current"
+  local lead = (align == "right") and math.max(0, width - content_w) or 0
+  local chunks = {}
+  if lead > 0 then chunks[#chunks + 1] = { string.rep(" ", lead) } end
+  for i, it in ipairs(items) do
+    if i > 1 then chunks[#chunks + 1] = { " " } end  -- transparent gap
+    local is_active = (active == nil) or (i == active)
+    local pill_hl   = is_active and hl_group or "PickerStatusDim"
+    chunks[#chunks + 1] = { string.rep(" ", PAD), pill_hl }
+    if it.icon ~= "" then
+      -- icon hue layered UNDER the pill bg group: pill_hl provides the
+      -- surface (or none, when dim), icon hl overrides the fg.
+      chunks[#chunks + 1] = { it.icon, { pill_hl, icon_hl_for(it.kind) } }
+      chunks[#chunks + 1] = { " ", pill_hl }
+    end
+    if it.text ~= "" then chunks[#chunks + 1] = { it.text, pill_hl } end
+    chunks[#chunks + 1] = { string.rep(" ", PAD), pill_hl }
+  end
+  pcall(api.nvim_buf_set_extmark, buf, ns, 0, 0, {
+    virt_text     = chunks,
+    virt_text_pos = "overlay",
+    hl_mode       = "combine",
+  })
+end
+
+local function as_list(side)
+  if side == nil or side == "" then return {} end
+  if type(side) == "string" then return { side } end
+  if type(side) == "table" then
+    if side.icon or side.label or side.value then return { side } end  -- single chip dict
+    return side                                                         -- already a list
+  end
+  return {}
+end
+
+--- Render the status bar from `{ left = ..., right = ... }`. Each side
+--- accepts:
+---   string                              → single pill
+---   chip dict { icon, label, value }    → single pill
+---   array of strings / chip dicts       → multiple pills with gaps
+function UI:set_status(segments)
+  segments = segments or {}
+  render_pills(self.status_left_buf,  self.status_left_ns,  self.status_left_win,
+    as_list(segments.left),  "PickerStatusLeft",  "left",  true)   -- breadcrumb: emphasise current
+  render_pills(self.status_right_buf, self.status_right_ns, self.status_right_win,
+    as_list(segments.right), "PickerStatusRight", "right", false)  -- cwd: uniform surface
+end
+
+--- Fine-grained layout reconciliation for in-place picker refresh
+--- (iter BL). Compares the new opts against the current UI shape and
+--- only closes / reopens the windows whose shape actually changed.
+--- Currently only `preview` (boolean) is reconciled; width/height/
+--- preview_pct are deferred — they don't differ between the four
+--- router nav twin targets that this work enables.
+function UI:reconcile(opts)
+  opts = opts or {}
+  -- Coerce truthy non-boolean values ("fn", "item", function — all set
+  -- by router.backend.translate when the node ships a custom preview fn
+  -- or string variant) to plain true. Without this, want_preview = "fn"
+  -- compared against self.preview_enabled = true is FALSE, and the
+  -- off->on branch fires every time, leaking a new preview win on every
+  -- nav transition into a custom-items node.
+  local want_preview = opts.preview
+  if want_preview == nil then
+    want_preview = self.preview_enabled
+  else
+    want_preview = want_preview ~= false  -- any non-false value → enable
+  end
+
+  if want_preview == self.preview_enabled then
+    return  -- nothing to do at layout level
+  end
+
+  if want_preview then
+    -- off → on: create preview buf/win mirroring UI:open()'s preview branch.
+    -- Recompute geometry against the live editor: right_w cached in self
+    -- is 0 when the UI was constructed with preview=false, so we re-derive
+    -- left_w/right_w from total_width + preview_pct using the same formula
+    -- as M.new (iter S: total = left+right+6, 2-cell visible gap).
+    local pct = self.preview_pct
+    local budget = math.max(8, self.total_width - 6)
+    local right_w = math.max(8, math.floor(budget * pct))
+    local left_w  = math.max(8, budget - right_w)
+
+    -- Anchor preview row/col against the live input window so we don't
+    -- drift if the editor was resized after open().
+    local in_cfg = api.nvim_win_get_config(self.input_win)
+    local origin_r = in_cfg.row - 1   -- input_float_row = origin_r + 1
+    local origin_c = in_cfg.col
+    local preview_float_row = origin_r + 1
+    local preview_float_col = origin_c + left_w + 4
+    local preview_content_h = math.max(1, self.height - 2)
+
+    self.preview_buf, self.preview_win =
+      self:_create_preview_win(right_w, preview_float_row, preview_float_col, preview_content_h)
+
+    -- Update cached geometry so callers (status bar, preview render) see
+    -- the new right column width.
+    self.right_w = right_w
+    self.preview_width = right_w
+    self.preview_enabled = true
+
+    -- If a status bar is currently up (left side exists), restore the right
+    -- pill too so set_status({right=...}) still has somewhere to render.
+    -- _open_status_bar (called once at open time) creates the right side
+    -- only when preview_enabled was true at the time; reconciling preview
+    -- on later must do the same recovery.
+    if self.status_left_win and api.nvim_win_is_valid(self.status_left_win)
+       and not (self.status_right_win and api.nvim_win_is_valid(self.status_right_win)) then
+      self.status_right_win, self.status_right_buf, self.status_right_ns =
+        open_side_win(self, "right")
+    end
+  else
+    -- on → off: tear down preview win/buf and the right-side status (if any).
+    if self.preview_win and api.nvim_win_is_valid(self.preview_win) then
+      pcall(api.nvim_win_close, self.preview_win, true)
+    end
+    if self.preview_buf and api.nvim_buf_is_valid(self.preview_buf) then
+      pcall(api.nvim_buf_delete, self.preview_buf, { force = true })
+    end
+    self.preview_win, self.preview_buf = nil, nil
+    -- Clear preview render state so a future on→off→on cycle doesn't
+    -- replay a stale pending render against the new buffer.
+    self._preview_pending_item = nil
+    self._preview_last_key     = nil
+    if self.status_right_win and api.nvim_win_is_valid(self.status_right_win) then
+      pcall(api.nvim_win_close, self.status_right_win, true)
+    end
+    if self.status_right_buf and api.nvim_buf_is_valid(self.status_right_buf) then
+      pcall(api.nvim_buf_delete, self.status_right_buf, { force = true })
+    end
+    self.status_right_win, self.status_right_buf, self.status_right_ns = nil, nil, nil
+    self.preview_enabled = false
+  end
+end
+
+function UI:close()
+  self._preview_pending_item = nil
+
+  -- Clear extmark namespaces.
+  if self.input_buf and api.nvim_buf_is_valid(self.input_buf) and self.input_ns then
+    pcall(api.nvim_buf_clear_namespace, self.input_buf, self.input_ns, 0, -1)
+  end
+  if self.list_buf and api.nvim_buf_is_valid(self.list_buf) then
+    if self.sel_ns  then pcall(api.nvim_buf_clear_namespace, self.list_buf, self.sel_ns,  0, -1) end
+    if self.volt_ns then pcall(api.nvim_buf_clear_namespace, self.list_buf, self.volt_ns, 0, -1) end
+  end
+
+  -- iter AP: status bar teardown first (must precede input_win close).
+  self:_close_status_bar()
+
+  -- Close wins.
+  for _, w in ipairs({
+    self.preview_win, self.list_win, self.input_win,
+  }) do
+    if w and api.nvim_win_is_valid(w) then
+      pcall(api.nvim_win_close, w, true)
+    end
+  end
+
+  -- Delete bufs.
+  for _, b in ipairs({
+    self.preview_buf, self.list_buf, self.input_buf,
+  }) do
+    if b and api.nvim_buf_is_valid(b) then
+      pcall(api.nvim_buf_delete, b, { force = true })
+    end
+  end
+
+  -- iter X: deliberate reach into volt's internal per-buf state table.
+  -- volt exposes no public teardown (M.close just feeds a `q` keypress),
+  -- so we clear the entry directly. Type-guarded against volt API drift.
+  local ok, volt_state = pcall(require, "volt.state")
+  if ok and type(volt_state) == "table" and self.list_buf then
+    volt_state[self.list_buf] = nil
+  end
+
+  self.input_win, self.input_buf = nil, nil
+  self.list_win,  self.list_buf  = nil, nil
+  self.preview_win, self.preview_buf = nil, nil
+  self.win, self.buf = nil, nil
+  self.volt_ns, self.sel_ns, self.input_ns, self.mark_ns = nil, nil, nil, nil
+  self._preview_last_key = nil
+end
+
+-- Exports for tests + config plumbing.
+M.UI = UI
+M._split_by_positions = split_by_positions
+M._basename = basename
+M._truncate_middle = truncate_middle
+M._truncate_path = truncate_path
+M._segs_from_snacks = segs_from_snacks
+
+-- Called by picker.config.setup() after option merges. Re-runs the
+-- highlight setup so config.highlight.* takes effect immediately.
+function M._reapply_highlights()
+  sel_variant_cache = {}
+  pcall(setup_highlights)
+end
+
+return M

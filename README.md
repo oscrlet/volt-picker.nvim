@@ -1,0 +1,152 @@
+# volt-picker.nvim
+
+A fully configurable picker **front-end** for Neovim — a fuzzy-finding UI
+that only cares about drawing: type, filter, and preview in real time. You
+supply the data and a little config; it owns the layout, windows, and colors.
+
+> The module is `volt-picker`: `require("volt-picker")`.
+
+## Preview
+
+![volt-picker demo](docs/demo.png)
+
+> See [The four windows](#the-four-windows) below for the labeled breakdown.
+
+---
+
+## The four windows
+
+```
+┌─ ① status bar ───────────────────────┐
+│  Find Files   git:main      ~/project │   ← chips: breadcrumb / source / cwd
+└───────────────────────────────────────┘
+┌─ ② input ────────────────┐ ┌─ ④ previewer ──────────┐
+│ > init                    │ │  1 local M = {}        │   ← live per-selection
+└───────────────────────────┘ │  2                     │
+┌─ ③ finder body ──────────┐ │  3 M.opts = {          │
+│ ▌ init.lua        lua     │ │  4   theme = "onedark" │
+│   init.lua    lua/mappings│ │  5 }                   │
+│   config      lua/core    │ │                        │
+└───────────────────────────┘ └────────────────────────┘
+```
+
+| Window | What it is | Config |
+|--------|------------|--------|
+| ① status bar | One top line holding all chips (breadcrumb / source label / cwd) | `status.position = "top"｜"bottom"` |
+| ② input | Query box; matched characters are highlighted | `input.prompt = "> "` · `highlight.match_accent` |
+| ③ finder body | Result list; `▌` rail marks the current row | `highlight.rail_glyph` / `sel_bg` · `display.dir_style` |
+| ④ previewer | Previews the current selection on the right | `layout.preview` · `layout.preview_pct` |
+
+## Why volt-picker?
+
+Most pickers ship a **fixed interface** — how the windows are arranged, where
+the preview goes, what the colors are; you only get to tweak around the edges.
+volt-picker pulls "presentation" out into a standalone front-end: it renders
+any searchable list as a set of floating windows that converge as you type,
+and the layout, windows, and highlights are entirely yours. If you want a
+picker whose **look you fully own**, this is it.
+
+## Requirements
+
+| Dependency | Purpose |
+|------------|---------|
+| [`nvzone/volt`](https://github.com/nvzone/volt) | UI rendering library (floating windows + extmark rendering — the "volt" in the name comes from here) |
+| [`folke/snacks.nvim`](https://github.com/folke/snacks.nvim) | Fuzzy matcher + fd / rg / git data primitives |
+
+It does **not** depend on router or workspace.
+
+## Installation
+
+With [lazy.nvim](https://github.com/folke/lazy.nvim):
+
+```lua
+{
+  "oscrlet/volt-picker.nvim",
+  dependencies = { "nvzone/volt", "folke/snacks.nvim" },
+  opts = {},   -- optional; see defaults below
+}
+```
+
+Or call `require("volt-picker").setup({ ... })` yourself.
+
+## Configuration
+
+Defaults (deep-merged with your `setup()` opts; each `open(...)` call can
+override again at the call site — order: defaults < `setup()` < `open(opts)`):
+
+```lua
+require("volt-picker").setup({
+  layout = {
+    width       = nil,          -- nil → max(120, columns*0.8), capped
+    height      = nil,          -- nil → max(20, usable_lines*0.8), snapped
+    border      = "rounded",
+    preview     = true,         -- show the preview pane
+    preview_pct = 0.5,          -- right-pane fraction of the horizontal budget
+    row         = nil,          -- nil → vertically centered
+    col         = nil,          -- nil → horizontally centered
+  },
+  highlight = {
+    sel_bg       = nil,         -- nil → SnacksPickerListCursorLine / Visual
+    match_accent = nil,         -- nil → base46 yellow / red / "#e6c384"
+    rail_fg      = "#7fbbb3",   -- current-row rail glyph fg
+    rail_glyph   = "▌ ",        -- 2-cell rail string (1 glyph + 1 space)
+    mark_glyph   = "▐",         -- multi-select marker, right-aligned
+    mark_fg      = nil,         -- nil → base46 green / "#6cc58c"
+  },
+  input   = { prompt = "> " },
+  display = {
+    dir_style = "right",        -- "right" | "hide" | "parent"
+    truncate  = "middle",       -- "middle" | "head" | "tail"
+  },
+  status  = { position = "top" }, -- "top" | "bottom"
+})
+```
+
+## Usage
+
+Open a source:
+
+```lua
+require("volt-picker").open("files")   -- source: "files" / "grep" / custom items
+```
+
+Drop-in `vim.ui.select` replacement:
+
+```lua
+require("volt-picker").select(items, { prompt = "Pick one:" }, function(choice)
+  -- ...
+end)
+```
+
+### Keymaps
+
+| Key | Action |
+|-----|--------|
+| `<Tab>` | Toggle multi-select on the current item |
+| `<C-]>` | Open the action menu |
+| `<CR>` | Confirm |
+| `<C-c>` / `<Esc>` | Close |
+
+## Testing
+
+```sh
+./tests/picker/run_all.sh          # all picker harnesses
+./tests/picker/run_all.sh B M Q    # subset by iter name
+```
+
+A few UI specs that are deeply coupled to theme/geometry (exact base46 colors,
+window widths) only hold inside a host config environment; the rest pass
+standalone under `tests/minimal_init.lua`.
+
+## Special Thanks
+
+- [nvzone/volt](https://github.com/nvzone/volt) — the floating-window +
+  extmark rendering toolkit this front-end is built on (and named after).
+- [folke/snacks.nvim](https://github.com/folke/snacks.nvim) — its `picker`
+  supplies the fuzzy matcher and fd / rg / git data primitives.
+- [NvChad/base46](https://github.com/NvChad/base46) — the highlight system
+  the default colors derive from.
+
+## License
+
+See the repository for license details.
