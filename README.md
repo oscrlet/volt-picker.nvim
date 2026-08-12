@@ -55,6 +55,17 @@ picker whose **look you fully own**, this is it.
 
 It does **not** depend on router or workspace.
 
+### Snacks compatibility boundary
+
+Volt Picker treats Snacks as a data/matching backend. Access to Snacks picker
+sources, matcher, async runtime, source/layout configuration, diff renderer,
+and row formatting is isolated behind `volt-picker.adapters.snacks`. Core and
+UI modules depend on that adapter rather than Snacks's internal module layout,
+so compatibility work for future Snacks releases stays local to one boundary.
+
+`volt-picker.snacks_format` remains as a compatibility alias for callers that
+used the previous formatter module directly.
+
 ## Installation
 
 With [lazy.nvim](https://github.com/folke/lazy.nvim):

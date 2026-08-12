@@ -17,6 +17,7 @@ local api = vim.api
 local Finders = require("volt-picker.finders")
 local Matcher = require("volt-picker.matcher")
 local UI = require("volt-picker.ui")
+local Snacks = require("volt-picker.adapters.snacks")
 
 local M = {}
 
@@ -207,8 +208,8 @@ local function populate_session(view, source, opts)
       if opts.format == nil and opts.snacks_format == nil then
         opts.snacks_format = source
       end
-      local sok, srcs = pcall(require, "snacks.picker.config.sources")
-      if sok and type(srcs) == "table" and type(srcs[source]) == "table"
+      local srcs = Snacks.sources()
+      if type(srcs) == "table" and type(srcs[source]) == "table"
           and type(srcs[source].confirm) == "function" then
         opts._snacks_confirm = srcs[source].confirm
       end

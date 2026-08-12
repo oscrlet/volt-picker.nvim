@@ -636,13 +636,8 @@ function UI:_inner_w()
 end
 
 local function file_icon(file)
-  local ok_snacks, snacks = pcall(require, "snacks")
-  if ok_snacks and snacks and snacks.util and snacks.util.icon then
-    local ok, icon, hl = pcall(snacks.util.icon, file or "", "file")
-    if ok and icon and icon ~= "" then
-      return icon, hl or "PickerFile"
-    end
-  end
+  local icon, hl = require("volt-picker.adapters.snacks").file_icon(file)
+  if icon then return icon, hl or "PickerFile" end
   return "󰈔", "PickerFile"
 end
 
@@ -935,7 +930,9 @@ function UI:_build_item_row(entry, sel)
   end
   -- iter BG: snacks formatter reuse (tree / lsp_symbol / git_status / ...).
   if self.snacks_format then
-    local ok_sf, SF = pcall(require, "volt-picker.snacks_format")
+    local ok_sf, SF = pcall(function()
+      return require("volt-picker.adapters.snacks").format()
+    end)
     if ok_sf and SF.available() then
       local stub = SF.stub_for(self.snacks_format)
       if stub then
@@ -1483,8 +1480,8 @@ function UI:_render_preview(item)
     -- line-number gutters), so volt's git preview matches snacks.
     -- Falls back to plain ft=git text when the module is unavailable.
     if #out > 0 and not out[1]:match("^%[git show failed") then
-      local dok, diff = pcall(require, "snacks.picker.util.diff")
-      if dok and type(diff) == "table" and type(diff.render) == "function" then
+      local diff = require("volt-picker.adapters.snacks").diff()
+      if type(diff) == "table" and type(diff.render) == "function" then
         if not self._diff_ns then
           self._diff_ns = api.nvim_create_namespace("picker_ui_diff")
         end

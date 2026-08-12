@@ -15,8 +15,9 @@
 --   M.new_incremental(opts)  — IM with add_items/run/set_pattern/
 --                              get_matched/reset/abort. `self.tick` is
 --                              an alias for the inner snacks tick.
-local SnacksMatcher = require("snacks.picker.core.matcher")
-local Async         = require("snacks.picker.util.async")
+local Snacks        = require("volt-picker.adapters.snacks")
+local SnacksMatcher = Snacks.matcher()
+local Async         = Snacks.async()
 
 local YIELD_MS         = 1
 local PARTIAL_INTERVAL = 500

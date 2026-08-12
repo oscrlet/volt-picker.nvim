@@ -6,7 +6,7 @@
 set -u
 cd "$(dirname "$0")/../.."
 
-iters=("${@}")
+iters=("$@")
 if [ ${#iters[@]} -eq 0 ]; then
   iters=(B C E F H1 H2 H3 I J K L M N Q T X AH AK AK_clipboard AL AO AS AV AW AX AY BF BG BH BI BL)
 fi
@@ -15,13 +15,20 @@ total_pass=0
 total_fail=0
 failed=()
 
+# Run the stable adapter boundary contract first. Historical UI harnesses below
+# may depend on host theme/clipboard geometry; their failure must not mask this
+# compatibility gate. Disable ShaDa and swap for hermetic headless execution.
+nvim --headless -i NONE -u tests/minimal_init.lua -c "set noswapfile" \
+  -c "lua dofile('$PWD/tests/picker/snacks_adapter_spec.lua')" -c "qa!" || exit 1
+
 for f in "${iters[@]}"; do
   path="tests/picker/iter_${f}.lua"
   if [ ! -f "$path" ]; then
     echo "SKIP iter$f (no file at $path)"
     continue
   fi
-  out=$(nvim --headless -u tests/minimal_init.lua -c "lua dofile('$PWD/$path')" -c "qa!" 2>&1)
+  out=$(nvim --headless -i NONE -u tests/minimal_init.lua -c "set noswapfile" \
+    -c "lua dofile('$PWD/$path')" -c "qa!" 2>&1)
   rc=$?
   last=$(echo "$out" | grep -E "[0-9]+/[0-9]+ PASS" | tail -1)
   n=$(echo "$last" | awk '{print $1}' | cut -d/ -f1)

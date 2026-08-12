@@ -3,7 +3,8 @@
 --
 -- Sync APIs : function(opts) → item[]
 -- Async APIs: function(opts, on_batch, on_done) → cancel_fn
-local DEFAULT_SCORE = require("snacks.picker.core.matcher").DEFAULT_SCORE
+local Snacks = require("volt-picker.adapters.snacks")
+local DEFAULT_SCORE = Snacks.default_score()
 
 local M = {}
 
@@ -24,7 +25,7 @@ local M = {}
 local function drive(finder_fn, on_batch, on_done, drive_opts)
   drive_opts = drive_opts or {}
   local no_file_fallback = drive_opts.no_file_fallback == true
-  local Async = require("snacks.picker.util.async")
+  local Async = Snacks.async()
   local cancelled = false
   local buffer = {}
   local flush_scheduled = false
@@ -175,7 +176,7 @@ function M.files_async(opts, on_batch, on_done)
     cwd = opts.cwd, hidden = opts.hidden, ignored = opts.ignored,
     follow = opts.follow, live = false, dirs = opts.dirs,
   }, { __index = ctx.picker.opts })
-  local finder_fn = require("snacks.picker.source.files").files(source_opts, ctx)
+  local finder_fn = Snacks.source("files").files(source_opts, ctx)
   return drive(finder_fn, on_batch, on_done)
 end
 
@@ -185,8 +186,8 @@ function M.git_files_async(opts, on_batch, on_done)
   local ctx = ctx_for(vim.tbl_extend("force", opts, { cwd = cwd }))
   local source_opts = setmetatable({ cwd = cwd }, { __index = ctx.picker.opts })
   -- snacks moved git_files: source.files.git_files → source.git.files
-  local git = require("snacks.picker.source.git")
-  local files_mod = require("snacks.picker.source.files")
+  local git = Snacks.source("git")
+  local files_mod = Snacks.source("files")
   local finder_fn = (git.files or files_mod.git_files)(source_opts, ctx)
   return drive(finder_fn, on_batch, on_done)
 end
@@ -202,7 +203,7 @@ function M.grep_async(opts, on_batch, on_done)
     cwd = opts.cwd, hidden = opts.hidden, ignored = opts.ignored,
     follow = opts.follow, need_search = true, dirs = opts.dirs,
   }, { __index = ctx.picker.opts })
-  local finder_fn = require("snacks.picker.source.grep").grep(source_opts, ctx)
+  local finder_fn = Snacks.source("grep").grep(source_opts, ctx)
   return drive(finder_fn, on_batch, on_done)
 end
 
@@ -267,9 +268,9 @@ end
 --      result.
 local function resolve_snacks_finder(source)
   -- 1. Resolve through sources config to a finder string.
-  local ok, sources = pcall(require, "snacks.picker.config.sources")
+  local sources = Snacks.sources()
   local finder_name = source
-  if ok and type(sources) == "table" then
+  if type(sources) == "table" then
     local entry = sources[source]
     if type(entry) == "table" and type(entry.finder) == "string" then
       finder_name = entry.finder
@@ -287,7 +288,7 @@ local function resolve_snacks_finder(source)
   --    config for workspace_symbols is "lsp_symbols" with opts.workspace
   --    = true; so we only hit the lsp.symbols path via step 1.
   local function try(modpath, field)
-    local mok, mod = pcall(require, "snacks.picker.source." .. modpath)
+    local mok, mod = pcall(Snacks.source, modpath)
     if not mok or type(mod) ~= "table" then return nil end
     if field then
       return type(mod[field]) == "function" and mod[field] or nil
@@ -347,8 +348,8 @@ function M.snacks_async(source, opts, on_batch, on_done)
   -- Inherit per-source defaults from snacks config (e.g. git_log sets
   -- args + format implicitly; lsp_symbols sets filter etc.). Caller's
   -- opts overlay on top.
-  local sok, sources = pcall(require, "snacks.picker.config.sources")
-  local source_defaults = (sok and type(sources) == "table" and type(sources[source]) == "table")
+  local sources = Snacks.sources()
+  local source_defaults = (type(sources) == "table" and type(sources[source]) == "table")
       and sources[source] or {}
 
   local source_opts = setmetatable({}, { __index = ctx.picker.opts })
@@ -378,11 +379,11 @@ function M.snacks_async(source, opts, on_batch, on_done)
   -- `opts.actions` to enumerate the catalog. snacks.picker.config.init
   -- does this injection during its normalize pass; we bypass that
   -- pipeline, so inject manually.
-  if sok and type(sources) == "table" then
+  if type(sources) == "table" then
     source_opts.sources = source_opts.sources or sources
   end
-  local lok, layouts = pcall(require, "snacks.picker.config.layouts")
-  if lok and type(layouts) == "table" then
+  local layouts = Snacks.layouts()
+  if type(layouts) == "table" then
     source_opts.layouts = source_opts.layouts or layouts
   end
 
