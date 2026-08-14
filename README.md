@@ -18,7 +18,7 @@ supply the data and a little config; it owns the layout, windows, and colors.
 
 ```
 ┌─ ① status bar ───────────────────────┐
-│  Find Files   git:main      ~/project │   ← chips: breadcrumb / source / cwd
+│  Find Files  │  git:main    ~/project │   ← segmented breadcrumb / source / cwd
 └───────────────────────────────────────┘
 ┌─ ② input ────────────────┐ ┌─ ④ previewer ──────────┐
 │ > init                    │ │  1 local M = {}        │   ← live per-selection
@@ -32,8 +32,8 @@ supply the data and a little config; it owns the layout, windows, and colors.
 
 | Window | What it is | Config |
 |--------|------------|--------|
-| ① status bar | One top line holding all chips (breadcrumb / source label / cwd) | `status.position = "top"｜"bottom"` |
-| ② input | Query box; matched characters are highlighted | `input.prompt = "> "` · `highlight.match_accent` |
+| ① status bar | Continuous Chrome shelf; breadcrumb segments use inset vertical dividers | `status.position = "top"｜"bottom"` |
+| ② input | Query box; matched characters are highlighted | `input.prompt = " "` · `highlight.match_accent` |
 | ③ finder body | Result list; `▌` rail marks the current row | `highlight.rail_glyph` / `sel_bg` · `display.dir_style` |
 | ④ previewer | Previews the current selection on the right | `layout.preview` · `layout.preview_pct` |
 
@@ -99,12 +99,12 @@ require("volt-picker").setup({
   highlight = {
     sel_bg       = nil,         -- nil → SnacksPickerListCursorLine / Visual
     match_accent = nil,         -- nil → base46 yellow / red / "#e6c384"
-    rail_fg      = "#7fbbb3",   -- current-row rail glyph fg
+    rail_fg      = nil,         -- nil → Workbench/base46 focus accent
     rail_glyph   = "▌ ",        -- 2-cell rail string (1 glyph + 1 space)
     mark_glyph   = "▐",         -- multi-select marker, right-aligned
     mark_fg      = nil,         -- nil → base46 green / "#6cc58c"
   },
-  input   = { prompt = "> " },
+  input   = { prompt = " " },
   display = {
     dir_style = "right",        -- "right" | "hide" | "parent"
     truncate  = "middle",       -- "middle" | "head" | "tail"

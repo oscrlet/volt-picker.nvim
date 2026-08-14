@@ -1,6 +1,5 @@
--- iter AO/AP/AQ/AR — split status bar (two pill windows: above input
--- and above preview), multi-segment breadcrumb pills with transparent
--- gaps, floating-tag offset above the picker frame.
+-- Segmented Chrome status shelf: two windows above input and preview,
+-- contiguous breadcrumb segments with inset vertical dividers.
 local pass, fail = 0, 0
 local function check(name, ok, detail)
   if ok then pass = pass + 1; io.write(("PASS  %s\n"):format(name))
@@ -38,7 +37,7 @@ check("right row matches left row",            right_row == left_row)
 check("left col aligned to input col",          left_col  == in_pos[2])
 check("right col aligned to preview col",       right_col == pv_pos[2])
 
--- ── 2. Left rendering: 2 pills + transparent gap between ──
+-- ── 2. Left rendering: 2 segments + shared divider ──
 local function chunks_of(buf, ns)
   local marks = api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
   local out = {}
@@ -79,12 +78,17 @@ end
 
 local lc = chunks_of(h1.ui.status_left_buf, h1.ui.status_left_ns)
 local lp = pills_of(lc)
-local has_gap = false
+local divider_count = 0
 for _, c in ipairs(lc) do
-  if surface_of(c) == nil and (c[1] or ""):match("^ +$") then has_gap = true end
+  if c[2] == "PickerChromeDivider" and c[1] == "│" then
+    divider_count = divider_count + 1
+  end
 end
 check("left side renders 2 pills", #lp == 2, ("count=%d"):format(#lp))
-check("left side has transparent gap between pills", has_gap)
+check("left side has one vertical segment divider", divider_count == 1,
+  ("count=%d"):format(divider_count))
+check("left side uses continuous chrome surface",
+  vim.wo[h1.ui.status_left_win].winhl:find("Normal:PickerChromeSurface", 1, true) ~= nil)
 
 -- chip D: the LAST (current) crumb is emphasised (PickerStatusLeft surface),
 -- earlier crumbs recede to PickerStatusDim.
@@ -156,6 +160,14 @@ check("adapter: breadcrumb split into 3 pills",
 check("adapter: pill 1 'Root'",       crumb_pills[1] and crumb_pills[1].text:find("Root", 1, true) ~= nil)
 check("adapter: pill 2 'Files'",      crumb_pills[2] and crumb_pills[2].text:find("Files", 1, true) ~= nil)
 check("adapter: pill 3 = node.title", crumb_pills[3] and crumb_pills[3].text:find("ChildNode", 1, true) ~= nil)
+local adapter_dividers = 0
+for _, c in ipairs(lc) do
+  if c[2] == "PickerChromeDivider" and c[1] == "│" then
+    adapter_dividers = adapter_dividers + 1
+  end
+end
+check("adapter: three breadcrumb segments use two dividers", adapter_dividers == 2,
+  ("count=%d"):format(adapter_dividers))
 h3.teardown()
 
 io.write(("\n%d/%d PASS\n"):format(pass, pass + fail))

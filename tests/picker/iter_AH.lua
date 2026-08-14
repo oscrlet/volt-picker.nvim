@@ -60,7 +60,7 @@ vim.wait(50)
 picker.setup({
   highlight = { rail_glyph = "▌ ", rail_fg = nil, match_accent = nil },
   display   = { dir_style = "right", truncate = "middle" },
-  input     = { prompt = "> " },
+  input     = { prompt = " " },
   layout    = { preview_pct = 0.5 },
 })
 

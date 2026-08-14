@@ -100,16 +100,16 @@ check("after=close action fired", close_fired == 1)
 check("parent torn down after close action", h._state.torn_down)
 
 -- iter AU: chip-style hls (own bg ≠ PickerListBg) must be PRESERVED on
--- sel rows so paired fg+bg keeps its contrast. The action menu's
--- shortcut chunk uses PickerStatusLeft (dark fg on blue bg) — must not
--- be flattened to dark-on-sel_bg.
+-- sel rows so paired fg+bg keeps its contrast. Segmented Chrome status
+-- text is now fg-only, so use a dedicated chip fixture with a real bg.
 do
+  api.nvim_set_hl(0, "PickerTestChip", { fg = "#202020", bg = "#80a0c0" })
   local pj = picker.open("custom", {
     title  = "chip preserve",
     items  = { { text = "x" } },
     format = function(it)
       return {
-        { "<C-y>", "PickerStatusLeft" },  -- chip with own bg
+        { "<C-y>", "PickerTestChip"   },  -- chip with own bg
         { "  ",    "PickerListBg"     },  -- picker fill (swaps to sel)
         { it.text, "PickerFile"       },  -- fg-only (sel_variant)
       }
@@ -118,8 +118,8 @@ do
   vim.wait(150)
   local segs = pj.ui:_build_item_row(pj.ui.matched[1], true)
   -- seg[1] = rail, seg[2] = chip preserved, seg[3] = fill→PickerSelBg, seg[4] = sel_variant
-  check("chip-style hl preserved on sel row (PickerStatusLeft kept) [iter AU]",
-    segs[2] and segs[2][2] == "PickerStatusLeft",
+  check("chip-style hl preserved on sel row (own bg kept) [iter AU]",
+    segs[2] and segs[2][2] == "PickerTestChip",
     ("seg2=%s"):format(vim.inspect(segs[2])))
   check("picker-fill hl swapped to PickerSelBg on sel row [iter AU]",
     segs[3] and segs[3][2] == "PickerSelBg",

@@ -447,6 +447,7 @@ local function build_session(source, opts)
     -- iter AP: status = { left, right }. A function is resolved at open.
     status          = type(opts.status) == "function" and opts.status() or opts.status,
     status_position = opts.status_position,
+    hints           = opts.hints,
   })
 
   local state = {

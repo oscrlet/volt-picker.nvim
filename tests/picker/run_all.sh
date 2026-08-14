@@ -19,7 +19,11 @@ failed=()
 # may depend on host theme/clipboard geometry; their failure must not mask this
 # compatibility gate. Disable ShaDa and swap for hermetic headless execution.
 nvim --headless -i NONE -u tests/minimal_init.lua -c "set noswapfile" \
-  -c "lua dofile('$PWD/tests/picker/snacks_adapter_spec.lua')" -c "qa!" || exit 1
+  -c "lua dofile('$PWD/tests/picker/snacks_adapter_spec.lua'); vim.g.volt_spec_ok = true" \
+  -c "if !get(g:, 'volt_spec_ok', v:false) | cquit | endif" -c "qa!" || exit 1
+nvim --headless -i NONE -u tests/minimal_init.lua -c "set noswapfile" \
+  -c "lua dofile('$PWD/tests/picker/hint_bar_spec.lua'); vim.g.volt_spec_ok = true" \
+  -c "if !get(g:, 'volt_spec_ok', v:false) | cquit | endif" -c "qa!" || exit 1
 
 for f in "${iters[@]}"; do
   path="tests/picker/iter_${f}.lua"

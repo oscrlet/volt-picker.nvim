@@ -153,11 +153,17 @@ local function setup_highlights()
   -- Iter S adds the base46 middle fallback so NvChad users get 3-tier
   -- differentiation automatically even without explicit SnacksPicker* setup.
   local base46_ok, base46 = pcall(require, "base46")
-  local pal
+  local pal, base16
   if base46_ok and base46.get_theme_tb then
     local pal_ok, p = pcall(base46.get_theme_tb, "base_30")
     if pal_ok then pal = p end
+    local base16_ok, p16 = pcall(base46.get_theme_tb, "base_16")
+    if base16_ok then base16 = p16 end
   end
+  local focus_fg = (base16 and base16.base0D)
+    or resolve_fg("WorkbenchAccentFocus")
+    or (pal and pal.green)
+    or "#a7c080"
 
   -- NOTE: theme-derived groups below are set WITHOUT `default = true`. They
   -- depend on theme state (SnacksPicker*/base46) that may not exist at first
@@ -202,16 +208,17 @@ local function setup_highlights()
     api.nvim_set_hl(0, "PickerMatch", { link = "Search" })
   end
 
-  -- iter AP/AQ: status bar — single-row floating window above (or
-  -- below) the picker frame, with a 1-row breathing gap. Two segments
-  -- render as solid-bg pills floating on the editor canvas; the area
-  -- between them is transparent (PickerStatusBar links to Normal).
-  --
-  -- HL groups:
-  --   PickerStatusBar       win bg (transparent → editor Normal)
-  --   PickerStatusLeft      left pill bg + fg
-  --   PickerStatusRight     right pill bg + fg
-  api.nvim_set_hl(0, "PickerStatusBar", { link = "Normal", default = true })
+  -- Segmented Chrome: Breadcrumb and Hint share one tonal surface and one
+  -- direction-aware divider token. Content highlights remain fg-only.
+  api.nvim_set_hl(0, "PickerStatusBar", { link = "PickerChromeSurface", default = true })
+  api.nvim_set_hl(0, "PickerChromeSurface", { link = "PickerInputBg", default = true })
+  api.nvim_set_hl(0, "PickerChromeDivider", { link = "WinSeparator", default = true })
+  api.nvim_set_hl(0, "PickerHintBar", { link = "PickerChromeSurface", default = true })
+  api.nvim_set_hl(0, "PickerHintCanvas", { link = "PickerChromeSurface", default = true })
+  api.nvim_set_hl(0, "PickerHintKey", { link = "PickerStatusDim", default = true })
+  api.nvim_set_hl(0, "PickerHintFocus", { link = "PickerStatusLeft", default = true })
+  api.nvim_set_hl(0, "PickerHintModifier", { link = "Function", default = true })
+  api.nvim_set_hl(0, "PickerHintLabel", { link = "Comment", default = true })
 
   -- iter BC: preview target-line band (lsp symbol / grep / diagnostic
   -- match row). Visible cursorline-ish band so the match is locatable.
@@ -224,21 +231,39 @@ local function setup_highlights()
     api.nvim_set_hl(0, "PickerPreviewTarget", { link = "Visual" })
   end
 
-  -- Status pills. Both chips sit on FLAT palette surface tiers (not a
-  -- synthesized hue tint) — matching the picker's surface language (input /
-  -- list / preview tiers) and the flat, muted calm of the theme. The
-  -- breadcrumb is the brighter pill (raised surface + primary fg); cwd recedes
-  -- (lower surface + dim grey fg). No functional accent (teal rail / gold
-  -- match / green mark) is reused, so the chips never read as a "state".
+  -- Segmented Chrome owns the shelf background once. Breadcrumb/cwd content
+  -- groups are fg-only; embedded Workbench themes own the semantic aliases,
+  -- while standalone Volt sessions receive palette-derived fallbacks.
   do
-    -- breadcrumb (left): raised flat surface + primary fg.
     local left_bg = (pal and (pal.one_bg3 or pal.one_bg2 or pal.one_bg)) or "#3a4248"
     local left_fg = (pal and (pal.white or pal.light_grey)) or "#d3c6aa"
-    -- cwd (right): lower surface + dim fg, intentionally recessed.
-    local right_bg = (pal and (pal.one_bg or pal.black2)) or "#1d2226"
     local right_fg = (pal and (pal.light_grey or pal.grey_fg2)) or "#d3c6aa"
-    api.nvim_set_hl(0, "PickerStatusLeft",  { fg = left_fg,  bg = left_bg })
-    api.nvim_set_hl(0, "PickerStatusRight", { fg = right_fg, bg = right_bg })
+    if hl_exists("WorkbenchChrome") then
+      api.nvim_set_hl(0, "PickerChromeSurface", { link = "WorkbenchChrome" })
+      api.nvim_set_hl(0, "PickerChromeDivider", {
+        link = hl_exists("WorkbenchChromeDivider")
+          and "WorkbenchChromeDivider" or "WinSeparator",
+      })
+      api.nvim_set_hl(0, "PickerHintBar", { link = "WorkbenchChrome" })
+      api.nvim_set_hl(0, "PickerHintCanvas", { link = "WorkbenchChrome" })
+      api.nvim_set_hl(0, "PickerHintKey", {
+        link = hl_exists("WorkbenchHintKey") and "WorkbenchHintKey" or "PickerStatusDim",
+      })
+      api.nvim_set_hl(0, "PickerHintFocus", {
+        link = hl_exists("WorkbenchHintFocus") and "WorkbenchHintFocus" or "PickerStatusLeft",
+      })
+      api.nvim_set_hl(0, "PickerHintModifier", {
+        link = hl_exists("WorkbenchHintModifier") and "WorkbenchHintModifier" or "Function",
+      })
+      api.nvim_set_hl(0, "PickerHintLabel", {
+        link = hl_exists("WorkbenchHintLabel") and "WorkbenchHintLabel" or "Comment",
+      })
+    else
+      api.nvim_set_hl(0, "PickerChromeSurface", { fg = left_fg, bg = left_bg })
+    end
+    api.nvim_set_hl(0, "PickerStatusBar", { link = "PickerChromeSurface" })
+    api.nvim_set_hl(0, "PickerStatusLeft",  { fg = left_fg })
+    api.nvim_set_hl(0, "PickerStatusRight", { fg = right_fg })
 
     -- iter BR (chip B+D): breadcrumb identity by COLOUR on the icon glyph
     -- only — a muted semantic hue per source family. These are fg-only groups
@@ -252,7 +277,11 @@ local function setup_highlights()
     api.nvim_set_hl(0, "PickerChipGit",    { fg = chip_fg("green",  "#83c092") })
     api.nvim_set_hl(0, "PickerChipLsp",    { fg = chip_fg("blue",   "#7393b3") })
     api.nvim_set_hl(0, "PickerChipDiag",   { fg = chip_fg("orange", "#e69875") })
-    api.nvim_set_hl(0, "PickerChipNav",    { fg = chip_fg("teal",   "#7fbbb3") })
+    if hl_exists("WorkbenchAccentFocus") then
+      api.nvim_set_hl(0, "PickerChipNav", { link = "WorkbenchAccentFocus" })
+    else
+      api.nvim_set_hl(0, "PickerChipNav", { fg = focus_fg })
+    end
     api.nvim_set_hl(0, "PickerChipAlt",    { fg = chip_fg("purple", "#d699b6") })
 
     -- iter BR (chip D): inactive (non-current) breadcrumb pill — a faintly
@@ -261,8 +290,7 @@ local function setup_highlights()
     -- clearly BELOW the current crumb (one_bg3 raised + primary fg), giving
     -- canvas < dim < active surface tiers.
     local dim_fg = (pal and (pal.grey_fg2 or pal.light_grey or pal.grey_fg)) or "#7a8478"
-    local dim_bg = (pal and (pal.black2 or pal.darker_black)) or "#323a40"
-    api.nvim_set_hl(0, "PickerStatusDim", { fg = dim_fg, bg = dim_bg })
+    api.nvim_set_hl(0, "PickerStatusDim", { fg = dim_fg })
   end
 
   -- Selected row bg. Override via config.highlight.sel_bg (hex string).
@@ -309,18 +337,17 @@ local function setup_highlights()
   -- line_hl_group. Without an explicit bg the rail + its trailing space
   -- would render as a darker_black stripe on the sel row.
   local rail_fg_override = opt("highlight.rail_fg", nil)
-  local rail_fg          = rail_fg_override or "#7fbbb3"
-  local rail_default     = (rail_fg_override == nil) or nil
+  local rail_fg          = rail_fg_override or focus_fg
   if sel_bg then
-    api.nvim_set_hl(0, "PickerSelRail", { fg = rail_fg, bg = sel_bg, default = rail_default })
+    api.nvim_set_hl(0, "PickerSelRail", { fg = rail_fg, bg = sel_bg })
   else
-    api.nvim_set_hl(0, "PickerSelRail", { fg = rail_fg, default = rail_default })
+    api.nvim_set_hl(0, "PickerSelRail", { fg = rail_fg })
   end
 
   -- Multi-select marker glyph. Marked rows REUSE the selection block (same
   -- PickerSelBg full-row highlight as the cursor row); they're told apart by
-  -- the glyphs only — cursor = left rail ▌ (teal), marked = right ▐ (green).
-  -- So the marker is just a green glyph on the sel bg, mirroring PickerSelRail.
+  -- the glyphs only — cursor = left rail ▌ (focus accent), marked = right ▐
+  -- (success green). The marker remains distinct from the current-row cue.
   local mark_fg_override = opt("highlight.mark_fg", nil)
   local mark_fg          = mark_fg_override or (pal and pal.green) or "#6cc58c"
   local mark_default     = (mark_fg_override == nil) or nil
@@ -565,10 +592,11 @@ function M.new(opts)
     xpad           = 1,                -- volt's left padding (extmark offset)
     inner_pad      = 2,
     lead           = 1 + 2,            -- xpad + inner_pad
+    input_lead     = 1,                -- align query/status icons with selection rail
     right_pad      = 2,                -- iter T: trim _inner_w by 2 cells
     border         = opts.border or opt("layout.border", "rounded"),
     title          = opts.title or " Files ",
-    prompt         = opts.prompt or opt("input.prompt", "> "),
+    prompt         = opts.prompt or opt("input.prompt", " "),
     dir_style      = opts.dir_style or opt("display.dir_style", "right"),
     truncate_mode  = opts.truncate  or opt("display.truncate",  "middle"),
     -- iter AK (router adapter):
@@ -588,6 +616,7 @@ function M.new(opts)
     -- nil = disabled. Shape: { left = string|chip, right = string|chip }.
     _status_initial = opts.status,
     status_position = opts.status_position or opt("status.position", "top"),
+    _hints_initial  = opts.hints,
 
     -- state
     pattern  = "",
@@ -600,6 +629,9 @@ function M.new(opts)
     input_win   = nil, input_buf  = nil,
     list_win    = nil, list_buf   = nil,
     preview_win = nil, preview_buf = nil,
+    hint_win = nil, hint_buf = nil, hint_ns = nil,
+    hint_header_win = nil, hint_header_buf = nil, hint_header_ns = nil,
+    hint_state = "hidden",
     volt_ns     = nil,
     sel_ns      = nil,
     input_ns    = nil,
@@ -1110,7 +1142,7 @@ function UI:redraw_input()
   -- iter T: 3-line buf. Rows = `<pad>/<lead><prompt><pattern>/<pad>`. Content
   -- on lnum 2 (buf row 1).
   if not (self.input_buf and api.nvim_buf_is_valid(self.input_buf)) then return end
-  local lead_str = string.rep(" ", self.lead)
+  local lead_str = string.rep(" ", self.input_lead)
   local content = lead_str .. (self.prompt or "") .. (self.pattern or "")
   local was_modifiable = vim.bo[self.input_buf].modifiable
   pcall(function() vim.bo[self.input_buf].modifiable = true end)
@@ -1121,8 +1153,8 @@ function UI:redraw_input()
     pcall(api.nvim_buf_clear_namespace, self.input_buf, self.input_ns, 0, -1)
     if (self.prompt or "") ~= "" then
       -- iter V: prompt extmark on buf row 0 (single-row content).
-      pcall(api.nvim_buf_set_extmark, self.input_buf, self.input_ns, 0, self.lead, {
-        end_col = self.lead + #self.prompt,
+      pcall(api.nvim_buf_set_extmark, self.input_buf, self.input_ns, 0, self.input_lead, {
+        end_col = self.input_lead + #self.prompt,
         hl_group = "PickerPrompt",
       })
     end
@@ -1149,7 +1181,7 @@ function UI:set_pattern(text)
   self.pattern = text
   self:redraw_input()
   if self.input_win and api.nvim_win_is_valid(self.input_win) then
-    local end_col = self.lead + #(self.prompt or "") + #text
+    local end_col = self.input_lead + #(self.prompt or "") + #text
     -- iter V: content row is lnum 1 (single-row input buf).
     pcall(api.nvim_win_set_cursor, self.input_win, { 1, end_col })
   end
@@ -1667,6 +1699,10 @@ function UI:_install_keymaps()
   map("n", "<Esc>", function() self:close() end)
   map("n", "q", function() self:close() end)
   map({ "i", "n" }, "<C-c>", function() self:close() end)
+  local toggle_key = self._hints_initial and self._hints_initial.toggle_key
+  if toggle_key and toggle_key ~= "" then
+    map({ "i", "n" }, toggle_key, function() self:toggle_hint_labels() end)
+  end
 end
 
 --- iter BL: re-installable keymap binding for in-place picker refresh.
@@ -1711,7 +1747,7 @@ function UI:_install_input_autocmds()
     callback = function()
       if not (self.input_buf and api.nvim_buf_is_valid(self.input_buf)) then return end
       local line = api.nvim_buf_get_lines(self.input_buf, 0, 1, false)[1] or ""
-      local prefix = string.rep(" ", self.lead) .. (self.prompt or "")
+      local prefix = string.rep(" ", self.input_lead) .. (self.prompt or "")
       local pat
       if line:sub(1, #prefix) == prefix then
         pat = line:sub(#prefix + 1)
@@ -1726,8 +1762,8 @@ function UI:_install_input_autocmds()
       if self.input_ns then
         pcall(api.nvim_buf_clear_namespace, self.input_buf, self.input_ns, 0, -1)
         if (self.prompt or "") ~= "" then
-          pcall(api.nvim_buf_set_extmark, self.input_buf, self.input_ns, 0, self.lead, {
-            end_col = self.lead + #self.prompt,
+          pcall(api.nvim_buf_set_extmark, self.input_buf, self.input_ns, 0, self.input_lead, {
+            end_col = self.input_lead + #self.prompt,
             hl_group = "PickerPrompt",
           })
         end
@@ -1757,7 +1793,7 @@ function UI:_install_input_autocmds()
     if not (self.input_buf and api.nvim_buf_is_valid(self.input_buf)) then return end
     if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then return end
     local pos = api.nvim_win_get_cursor(self.input_win)
-    local min_col = self.lead + #(self.prompt or "")
+    local min_col = self.input_lead + #(self.prompt or "")
     if pos[1] ~= 1 then
       local line0 = api.nvim_buf_get_lines(self.input_buf, 0, 1, false)[1] or ""
       pcall(api.nvim_win_set_cursor, self.input_win, { 1, math.max(min_col, #line0) })
@@ -1869,7 +1905,18 @@ function UI:open()
   local statusline_rows = (vim.o.laststatus > 0) and 1 or 0
   local cmd_rows        = math.max(1, vim.o.cmdheight or 1)
   local usable_lines    = math.max(12, vim.o.lines - cmd_rows - statusline_rows)
-  local origin_r = math.max(0, math.floor((usable_lines - H) / 2))
+  -- Top status chrome lives outside H. Center the complete visual envelope,
+  -- otherwise a three-row breadcrumb steals breathing room only from above
+  -- while leaving the old, larger gap below the Picker body.
+  local top_chrome_rows = 0
+  if type(self._status_initial) == "table"
+      and (self.status_position or "top") == "top" then
+    top_chrome_rows = self._hints_initial and self._hints_initial.placement == "left"
+        and math.max(1, tonumber(self._hints_initial.icon_rows) or 3) or 1
+  end
+  local envelope_h = H + top_chrome_rows
+  local origin_r = math.max(0,
+    math.floor((usable_lines - envelope_h) / 2) + top_chrome_rows)
   local origin_c = math.max(0, math.floor((vim.o.columns - W) / 2))
   local left_w  = self.left_w
   local right_w = self.right_w
@@ -1947,12 +1994,13 @@ function UI:open()
     self:_open_status_bar()
     self:set_status(self._status_initial)
   end
+  if type(self._hints_initial) == "table" then self:_open_hint_bar() end
 
   self:_install_keymaps()
   self:_install_input_autocmds()
 
   -- ── Cursor & insert mode on input float (lnum 1 — single content row) ──
-  local init_col = self.lead + #(self.prompt or "")
+  local init_col = self.input_lead + #(self.prompt or "")
   pcall(vim.cmd, "startinsert")
   pcall(api.nvim_win_set_cursor, self.input_win, { 1, init_col })
   vim.schedule(function()
@@ -1964,7 +2012,7 @@ function UI:open()
   end)
 end
 
--- ─── Chip bar (iter AO) ─────────────────────────────────────────────────────
+-- ─── Segmented Chrome shelf (iter AO) ───────────────────────────────────────
 
 local function border_thickness(border)
   if border == nil or border == "none" or border == "" or border == "shadow" then
@@ -1973,13 +2021,296 @@ local function border_thickness(border)
   return 1  -- single / double / rounded / solid / table
 end
 
--- iter AP/AQ/AR: status bar geometry. Two independent 1-row floats:
+-- iter AP/AQ/AR: status shelf geometry. Two independent floats:
 --   left  — above the input/list column
 --   right — above the preview column (symmetry with the right pane);
 --           when preview is disabled, omitted.
 -- A 1-row gap between the bar and the picker's outer frame gives a
 -- detached "floating tag" feel rather than glued to the border.
 local STATUS_GAP = 1
+
+local function keycap(key)
+  return tostring(key or ""):gsub("^<", ""):gsub(">$", "")
+end
+
+local function ctrl_suffix(key)
+  local suffix = tostring(key or ""):match("^<C%-(.+)>$")
+  return suffix and suffix:upper() or keycap(key)
+end
+
+-- The visible segment envelope is the square, not the inner key field. Keep
+-- the one-cell inset inside that envelope so GUI frontends do not turn a
+-- nominally square Hint into a wide card after padding is added.
+local function hint_geometry(hints)
+  local rows = math.max(1, tonumber(hints.icon_rows) or 3)
+  local body_pad = 1
+  local outer_cols = math.max(6,
+    math.floor(rows * (tonumber(hints.cell_aspect) or 2) + 0.5))
+  -- Keep the complete Rail one width. If the measured body width cannot
+  -- center the four-cell CTRL modifier symmetrically, parity-adjust every
+  -- segment instead of widening only the header.
+  if (outer_cols - strw("CTRL")) % 2 ~= 0 then outer_cols = outer_cols + 1 end
+  local icon_cols = math.max(3, outer_cols - body_pad * 2)
+  outer_cols = icon_cols + body_pad * 2
+  return rows, icon_cols, outer_cols, body_pad
+end
+
+local function hint_rail_layout(hints, expanded)
+  local items = hints.items or {}
+  local icon_rows, icon_cols, segment_width, body_pad = hint_geometry(hints)
+  local label_width = 0
+  local suffix_width = 1
+  for _, item in ipairs(items) do
+    label_width = math.max(label_width, strw(item.label or ""))
+    suffix_width = math.max(suffix_width, strw(ctrl_suffix(item.key)))
+  end
+  local content_width = expanded and (label_width + 1 + icon_cols) or icon_cols
+  local optical_inset = body_pad + math.ceil((icon_cols - suffix_width) / 2)
+  local label_inset = expanded and optical_inset or body_pad
+  return {
+    icon_rows = icon_rows,
+    icon_cols = icon_cols,
+    body_pad = body_pad,
+    label_width = label_width,
+    optical_inset = optical_inset,
+    label_inset = label_inset,
+    key_col = label_inset + (expanded and (label_width + 1) or 0),
+    width = expanded and (label_inset + content_width + body_pad) or segment_width,
+  }
+end
+
+-- Keep the Hint rail in the same spatial rhythm as the Picker/Preview pair.
+-- This is measured in grid cells so it remains stable in terminal and GUI
+-- frontends regardless of their pixel-level font metrics.
+local HINT_PICKER_GAP = 2
+
+-- Shared Segmented Chrome separator. `orientation` describes the content
+-- flow, so a vertical Rail receives a horizontal divider and a horizontal
+-- Breadcrumb receives a vertical divider.
+local function segment_divider(orientation, span)
+  local glyph = orientation == "vertical" and "─" or "│"
+  return { string.rep(glyph, math.max(1, span or 1)), "PickerChromeDivider" }
+end
+
+function UI:_render_hint_header(layout)
+  layout = layout or hint_rail_layout(self._hints_initial or {}, false)
+  if not (self.hint_header_win and api.nvim_win_is_valid(self.hint_header_win)) then
+    self.hint_header_buf = api.nvim_create_buf(false, true)
+    vim.bo[self.hint_header_buf].bufhidden = "wipe"
+    self.hint_header_ns = api.nvim_create_namespace("picker_ui_hint_header")
+    self.hint_header_win = api.nvim_open_win(self.hint_header_buf, false, {
+      relative = "editor", row = 0, col = 0, width = layout.width,
+      height = layout.icon_rows, style = "minimal", border = "none", focusable = false,
+      zindex = (api.nvim_win_get_config(self.input_win).zindex or 50) + 1,
+      noautocmd = true,
+    })
+    vim.wo[self.hint_header_win].winhl =
+      "Normal:PickerChromeSurface,EndOfBuffer:PickerChromeSurface"
+  end
+  local input_pos = api.nvim_win_get_position(self.input_win)
+  api.nvim_win_set_config(self.hint_header_win, {
+    relative = "editor", row = input_pos[1],
+    col = math.max(0, input_pos[2] - layout.width - HINT_PICKER_GAP),
+    width = layout.width, height = layout.icon_rows, style = "minimal",
+    border = "none", focusable = false,
+    zindex = (api.nvim_win_get_config(self.input_win).zindex or 50) + 1,
+  })
+  local lines = {}
+  for _ = 1, layout.icon_rows do lines[#lines + 1] = "" end
+  api.nvim_buf_set_lines(self.hint_header_buf, 0, -1, false, lines)
+  api.nvim_buf_clear_namespace(self.hint_header_buf, self.hint_header_ns, 0, -1)
+  local middle = math.floor(layout.icon_rows / 2)
+  local ctrl_col = layout.key_col + math.floor((layout.icon_cols - strw("CTRL")) / 2)
+  local left = math.max(0, ctrl_col)
+  local right = math.max(0, layout.width - left - strw("CTRL"))
+  api.nvim_buf_set_extmark(self.hint_header_buf, self.hint_header_ns, middle, 0, {
+    virt_text = { { string.rep(" ", left) .. "CTRL" .. string.rep(" ", right),
+      "PickerHintModifier" } },
+    virt_text_pos = "overlay",
+  })
+end
+
+function UI:_render_hint_rail(expanded)
+  local hints, items = self._hints_initial or {}, self._hints_initial.items or {}
+  local layout = hint_rail_layout(hints, expanded == true)
+  local icon_rows, icon_cols, body_pad = layout.icon_rows, layout.icon_cols, layout.body_pad
+  local label_width, label_inset = layout.label_width, layout.label_inset
+  local width = layout.width
+  if not (self.hint_win and api.nvim_win_is_valid(self.hint_win)) then
+    self.hint_buf = api.nvim_create_buf(false, true)
+    vim.bo[self.hint_buf].bufhidden = "wipe"
+    self.hint_ns = api.nvim_create_namespace("picker_ui_hints")
+    self.hint_win = api.nvim_open_win(self.hint_buf, false, {
+      relative = "editor", row = 0, col = 0, width = width, height = 1,
+      style = "minimal", border = "none", focusable = false,
+      zindex = (api.nvim_win_get_config(self.input_win).zindex or 50) + 1,
+      noautocmd = true,
+    })
+    vim.wo[self.hint_win].winhl = "Normal:PickerChromeSurface,EndOfBuffer:PickerChromeSurface"
+    vim.wo[self.hint_win].winblend = 0
+  end
+  local input_pos = api.nvim_win_get_position(self.input_win)
+  local list_pos = api.nvim_win_get_position(self.list_win)
+  local list_cfg = api.nvim_win_get_config(self.list_win)
+  local height = math.max(1, (list_cfg.height or 1) + body_pad * 2)
+  api.nvim_win_set_config(self.hint_win, {
+    relative = "editor", row = list_pos[1],
+    col = math.max(0, input_pos[2] - width - HINT_PICKER_GAP),
+    width = width, height = height, style = "minimal",
+    border = "none", focusable = false,
+    zindex = (api.nvim_win_get_config(self.input_win).zindex or 50) + 1,
+  })
+  local lines = {}
+  for _ = 1, height do lines[#lines + 1] = "" end
+  api.nvim_buf_set_lines(self.hint_buf, 0, -1, false, lines)
+  api.nvim_buf_clear_namespace(self.hint_buf, self.hint_ns, 0, -1)
+  for index, item in ipairs(items) do
+    local label = item.label or ""
+    local chunks, first_row = {}, body_pad + (index - 1) * icon_rows
+    if first_row + icon_rows > height - body_pad then break end
+    -- The fixed-width label field expands left. Its text starts at the same
+    -- inset on every row while the key column keeps its screen position.
+    local key_hl = "PickerHintKey"
+    local middle = math.floor(icon_rows / 2)
+    if expanded then
+      chunks[#chunks + 1] = { label .. string.rep(" ", label_width - strw(label)) .. " ",
+        "PickerHintLabel" }
+    end
+    local suffix = ctrl_suffix(item.key)
+    local remaining = math.max(0, icon_cols - strw(suffix))
+    chunks[#chunks + 1] = { string.rep(" ", math.floor(remaining / 2)) .. suffix
+      .. string.rep(" ", math.ceil(remaining / 2)), key_hl }
+    api.nvim_buf_set_extmark(self.hint_buf, self.hint_ns, first_row + middle, 0, {
+      virt_text = chunks, virt_text_pos = "overlay",
+      virt_text_win_col = label_inset, hl_mode = "combine",
+    })
+    if index < #items then
+      local divider_inset = expanded and layout.optical_inset or (body_pad + 1)
+      api.nvim_buf_set_extmark(self.hint_buf, self.hint_ns,
+        first_row + icon_rows - 1, 0, {
+          virt_text = { segment_divider("vertical", width - divider_inset * 2) },
+          virt_text_pos = "overlay", virt_text_win_col = divider_inset,
+          hl_mode = "combine",
+        })
+      end
+  end
+  -- CTRL is the stable control handle for every visible state. Extend only
+  -- reallocates the Body; widening the Header creates an empty, ambiguous
+  -- surface because the modifier must remain above the fixed suffix column.
+  self:_render_hint_header(hint_rail_layout(hints, false))
+end
+
+function UI:set_hint_state(state)
+  local hints = self._hints_initial
+  if not hints or hints.placement ~= "left" then return false end
+  if state ~= "hidden" and state ~= "toggle" and state ~= "extend" then return false end
+  self.hint_state = state
+  self.hint_labels_visible = state == "extend"
+  if state == "hidden" then
+    self:_close_hint_body()
+    self:_close_hint_header()
+  else
+    self:_render_hint_rail(state == "extend")
+  end
+  return true
+end
+
+function UI:cycle_hint_state()
+  local next_state = ({ hidden = "toggle", toggle = "extend", extend = "hidden" })
+    [self.hint_state or "hidden"] or "hidden"
+  return self:set_hint_state(next_state)
+end
+
+-- Compatibility name retained for Router configs that already bind this
+-- action. Its behavior is now the complete hidden -> toggle -> extend cycle.
+function UI:toggle_hint_labels()
+  return self:cycle_hint_state()
+end
+
+function UI:_open_hint_bar()
+  local hints = self._hints_initial
+  if hints and hints.placement == "left" and self.input_win then
+    self.hint_state = "hidden"
+    self.hint_labels_visible = false
+    return
+  end
+  if not hints or (hints.placement ~= "bottom" and hints.placement ~= "top")
+      or not self.input_win then return end
+  local input_pos = api.nvim_win_get_position(self.input_win)
+  local bottom = self.list_win
+  if self.preview_win and api.nvim_win_is_valid(self.preview_win) then bottom = self.preview_win end
+  local bottom_pos = api.nvim_win_get_position(bottom)
+  local bottom_cfg = api.nvim_win_get_config(bottom)
+  -- Hint is attached to the component's bottom edge. Breadcrumb/status tags
+  -- may float with breathing room; action grammar must read as one persistent
+  -- chrome row, matching the Tool Dock adapter.
+  local row = bottom_pos[1] + bottom_cfg.height + border_thickness(bottom_cfg.border)
+  if hints.placement == "top" then row = math.max(0, input_pos[1] - 2) end
+  row = math.min(math.max(0, row), math.max(0, vim.o.lines - 2))
+  self.hint_buf = api.nvim_create_buf(false, true)
+  vim.bo[self.hint_buf].bufhidden = "wipe"
+  api.nvim_buf_set_lines(self.hint_buf, 0, -1, false, { "" })
+  self.hint_ns = api.nvim_create_namespace("picker_ui_hints")
+  local function build(items)
+    local chunks, width = {}, 0
+    for index, item in ipairs(items) do
+      if index > 1 then chunks[#chunks + 1], width = { " " }, width + 1 end
+      local hl = item.emphasis == "focus" and "PickerHintFocus" or "PickerHintKey"
+      local text = " " .. keycap(item.key) .. " "
+      chunks[#chunks + 1], width = { text, hl }, width + strw(text)
+      if hints.mode ~= "compact" and item.label then
+        text = " " .. item.label
+        chunks[#chunks + 1], width = { text, "PickerHintLabel" }, width + strw(text)
+      end
+    end
+    return chunks, width
+  end
+  local items = vim.deepcopy(hints.items or {})
+  local chunks, hint_width = build(items)
+  while hint_width > self.total_width and #items > 1 do
+    table.remove(items)
+    chunks, hint_width = build(items)
+  end
+  hint_width = math.min(self.total_width, math.max(1, hint_width))
+  self.hint_win = api.nvim_open_win(self.hint_buf, false, {
+    relative = "editor", row = row, col = input_pos[2], width = hint_width,
+    height = 1, style = "minimal", border = "none", focusable = false,
+    zindex = (api.nvim_win_get_config(self.input_win).zindex or 50) + 1,
+    noautocmd = true,
+  })
+  vim.wo[self.hint_win].winhl = "Normal:PickerHintCanvas,EndOfBuffer:PickerHintCanvas"
+  vim.wo[self.hint_win].winblend = 0
+  api.nvim_buf_set_extmark(self.hint_buf, self.hint_ns, 0, 0, {
+    virt_text = chunks, virt_text_pos = "overlay", hl_mode = "combine",
+  })
+end
+
+function UI:_close_hint_body()
+  if self.hint_win and api.nvim_win_is_valid(self.hint_win) then
+    pcall(api.nvim_win_close, self.hint_win, true)
+  end
+  if self.hint_buf and api.nvim_buf_is_valid(self.hint_buf) then
+    pcall(api.nvim_buf_delete, self.hint_buf, { force = true })
+  end
+  self.hint_win, self.hint_buf, self.hint_ns = nil, nil, nil
+end
+
+function UI:_close_hint_header()
+  if self.hint_header_win and api.nvim_win_is_valid(self.hint_header_win) then
+    pcall(api.nvim_win_close, self.hint_header_win, true)
+  end
+  if self.hint_header_buf and api.nvim_buf_is_valid(self.hint_header_buf) then
+    pcall(api.nvim_buf_delete, self.hint_header_buf, { force = true })
+  end
+  self.hint_header_win, self.hint_header_buf, self.hint_header_ns = nil, nil, nil
+end
+
+function UI:_close_hint_bar()
+  self:_close_hint_header()
+  self:_close_hint_body()
+  self.hint_state = "hidden"
+  self.hint_labels_visible = false
+end
 
 local function status_row(self)
   if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then return nil end
@@ -1995,7 +2326,9 @@ local function status_row(self)
     if row >= vim.o.lines then row = math.max(0, vim.o.lines - 1) end
     return row
   end
-  return math.max(in_pos[1] - 1 - STATUS_GAP, 0)
+  local rows = self._hints_initial and self._hints_initial.placement == "left"
+      and math.max(1, tonumber(self._hints_initial.icon_rows) or 3) or 1
+  return math.max(in_pos[1] - rows - STATUS_GAP, 0)
 end
 
 local function side_geometry(self, side)
@@ -2018,7 +2351,11 @@ local function open_side_win(self, side)
   local g = side_geometry(self, side)
   if not g then return nil, nil, nil end
   local buf = api.nvim_create_buf(false, true)
-  api.nvim_buf_set_lines(buf, 0, -1, false, { "" })
+  local rows = self._hints_initial and self._hints_initial.placement == "left"
+      and math.max(1, tonumber(self._hints_initial.icon_rows) or 3) or 1
+  local lines = {}
+  for _ = 1, rows do lines[#lines + 1] = "" end
+  api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].bufhidden = "wipe"
   local ns = api.nvim_create_namespace("picker_ui_status_" .. side)
   local in_cfg = api.nvim_win_get_config(self.input_win)
@@ -2027,7 +2364,7 @@ local function open_side_win(self, side)
     row       = g.row,
     col       = g.col,
     width     = g.width,
-    height    = 1,
+    height    = rows,
     style     = "minimal",
     border    = "none",
     focusable = false,
@@ -2039,7 +2376,7 @@ local function open_side_win(self, side)
     return nil, nil, nil
   end
   pcall(function()
-    vim.wo[win].winhl = "Normal:PickerStatusBar,EndOfBuffer:PickerStatusBar"
+    vim.wo[win].winhl = "Normal:PickerChromeSurface,EndOfBuffer:PickerChromeSurface"
   end)
   return win, buf, ns
 end
@@ -2065,7 +2402,7 @@ function UI:_close_status_bar()
   end
 end
 
--- iter BR (chip B): a chip's source family → the icon's semantic hue group.
+-- iter BR: a segment's source family → the icon's semantic hue group.
 -- Colour rides the glyph only (label stays neutral). The `kind` token is set
 -- by router.footer.crumb_kind; unknown / nil falls back to the nav family.
 local KIND_ICON_HL = {
@@ -2080,24 +2417,29 @@ local function icon_hl_for(kind)
   return KIND_ICON_HL[kind or ""] or "PickerChipNav"
 end
 
--- iter AR/BR: render a list of pills into one side of the bar. `pills` is
--- an array of seg specs (string or chip dict). Each pill renders as
--- 2-cell-padded segments; a transparent 1-cell gap separates adjacent pills.
--- The icon glyph carries a semantic hue (layered under the pill bg so it
--- keeps the surface); the label stays neutral.
--- align ∈ "left" (default) | "right" — where the pills sit in the side window.
--- emphasis = true (breadcrumb, chip D): the LAST pill is "current" (raised
--- surface via `hl_group`), earlier crumbs recede to PickerStatusDim (no bg).
--- emphasis = false (cwd): every pill uses `hl_group` as its surface.
--- Truncates / drops the LEFTMOST pill when the row overflows.
-local function render_pills(buf, ns, win, pills, hl_group, align, emphasis)
+-- Render an ordered list of content segments on one continuous shelf.
+-- Segments use horizontal padding and inset vertical dividers; the window's
+-- PickerChromeSurface supplies the only background. Icon glyphs may carry a
+-- semantic hue, while labels and current/dim emphasis remain fg-only.
+-- align ∈ "left" (default) | "right". Overflow drops the oldest left segment.
+local function render_pills(
+    buf, ns, win, pills, hl_group, align, emphasis, cell_aspect, content_pad)
   if not (buf and api.nvim_buf_is_valid(buf)) then return end
   pcall(api.nvim_buf_clear_namespace, buf, ns, 0, -1)
   if not pills or #pills == 0 then return end
 
-  local width = win and api.nvim_win_get_config(win).width or 0
-  local PAD   = 2                    -- cells of bg pad each side of a pill
-
+  local cfg = win and api.nvim_win_get_config(win) or {}
+  local width = cfg.width or 0
+  local rows = cfg.height or 1
+  local PAD = rows > 1
+      and math.max(2, math.floor(((rows - 1) / 2) * (cell_aspect or 2) + 0.5)) or 2
+  -- The first left-aligned segment shares the query field's fixed prefix
+  -- column. Later segments keep the compact optical padding derived from
+  -- the frontend cell aspect; otherwise a long breadcrumb loses a segment.
+  local function left_pad(index)
+    if align ~= "right" and index == 1 and content_pad then return content_pad end
+    return PAD
+  end
   -- Normalize to { icon, text, kind } records.
   local items = {}
   for _, p in ipairs(pills) do
@@ -2113,47 +2455,70 @@ local function render_pills(buf, ns, win, pills, hl_group, align, emphasis)
       kind = p.kind
     end
     if icon ~= "" or text ~= "" then
-      items[#items + 1] = { icon = icon, text = text, kind = kind }
+      items[#items + 1] = {
+        icon = icon, text = text, kind = kind, emphasis = p.emphasis,
+      }
     end
   end
   if #items == 0 then return end
-
-  local function pill_w(it)
-    return PAD + strw(it.icon) + (it.icon ~= "" and 1 or 0) + strw(it.text) + PAD
+  local function right_pad(index)
+    if align ~= "right" and index == #items and content_pad and content_pad > PAD then
+      return math.max(0, PAD - (content_pad - PAD))
+    end
+    return PAD
   end
 
-  -- Total content width = pills + (n-1) single-cell gaps.
-  local content_w = 0
-  for i, it in ipairs(items) do
-    content_w = content_w + pill_w(it)
-    if i > 1 then content_w = content_w + 1 end
+  local function pill_w(it, index)
+    return left_pad(index)
+      + strw(it.icon) + (it.icon ~= "" and 1 or 0)
+      + strw(it.text) + right_pad(index)
   end
+  local function total_width()
+    local total = 0
+    for i, it in ipairs(items) do
+      total = total + pill_w(it, i)
+      if i > 1 then total = total + 3 end
+    end
+    return total
+  end
+
+  -- Total content width = segments + inset vertical dividers (` │ `).
+  local content_w = total_width()
 
   -- Overflow: drop pills from the LEFT (oldest crumb) until we fit, or
   -- ellipsize the single remaining one's text.
   while content_w > width and #items > 1 do
-    content_w = content_w - (pill_w(items[1]) + 1)
     table.remove(items, 1)
+    content_w = total_width()
   end
   if content_w > width and #items == 1 then
     local it = items[1]
-    local budget = width - PAD - strw(it.icon) - (it.icon ~= "" and 1 or 0) - PAD - 1
+    local budget = width - left_pad(1)
+      - strw(it.icon) - (it.icon ~= "" and 1 or 0) - right_pad(1) - 1
     if budget < 2 then
       return  -- nothing sensible fits
     end
     it.text = "…" .. it.text:sub(-budget + 1)
-    content_w = pill_w(it)
+    content_w = pill_w(it, 1)
   end
 
   local active = emphasis and #items or nil  -- last pill is "current"
   local lead = (align == "right") and math.max(0, width - content_w) or 0
+  local function surface_hl(index, item)
+    local is_active = (active == nil) or (index == active)
+    return item.emphasis == "focus" and "PickerHintFocus"
+      or (is_active and hl_group or "PickerStatusDim")
+  end
   local chunks = {}
   if lead > 0 then chunks[#chunks + 1] = { string.rep(" ", lead) } end
   for i, it in ipairs(items) do
-    if i > 1 then chunks[#chunks + 1] = { " " } end  -- transparent gap
-    local is_active = (active == nil) or (i == active)
-    local pill_hl   = is_active and hl_group or "PickerStatusDim"
-    chunks[#chunks + 1] = { string.rep(" ", PAD), pill_hl }
+    if i > 1 then
+      chunks[#chunks + 1] = { " " }
+      chunks[#chunks + 1] = segment_divider("horizontal", 1)
+      chunks[#chunks + 1] = { " " }
+    end
+    local pill_hl = surface_hl(i, it)
+    chunks[#chunks + 1] = { string.rep(" ", left_pad(i)), pill_hl }
     if it.icon ~= "" then
       -- icon hue layered UNDER the pill bg group: pill_hl provides the
       -- surface (or none, when dim), icon hl overrides the fg.
@@ -2161,13 +2526,14 @@ local function render_pills(buf, ns, win, pills, hl_group, align, emphasis)
       chunks[#chunks + 1] = { " ", pill_hl }
     end
     if it.text ~= "" then chunks[#chunks + 1] = { it.text, pill_hl } end
-    chunks[#chunks + 1] = { string.rep(" ", PAD), pill_hl }
+    chunks[#chunks + 1] = { string.rep(" ", right_pad(i)), pill_hl }
   end
-  pcall(api.nvim_buf_set_extmark, buf, ns, 0, 0, {
+  pcall(api.nvim_buf_set_extmark, buf, ns, math.floor((rows - 1) / 2), 0, {
     virt_text     = chunks,
     virt_text_pos = "overlay",
     hl_mode       = "combine",
   })
+
 end
 
 local function as_list(side)
@@ -2187,10 +2553,16 @@ end
 ---   array of strings / chip dicts       → multiple pills with gaps
 function UI:set_status(segments)
   segments = segments or {}
+  local aspect = self._hints_initial and tonumber(self._hints_initial.cell_aspect) or nil
+  -- The shelf has no border while the query float retains an invisible,
+  -- background-coloured border as optical padding. Match screen columns,
+  -- not merely buffer-local columns, by including that one-cell inset.
+  local query_frame_inset = border_thickness(self.border)
   render_pills(self.status_left_buf,  self.status_left_ns,  self.status_left_win,
-    as_list(segments.left),  "PickerStatusLeft",  "left",  true)   -- breadcrumb: emphasise current
+    as_list(segments.left), "PickerStatusLeft", "left", true, aspect,
+    self.input_lead + query_frame_inset)
   render_pills(self.status_right_buf, self.status_right_ns, self.status_right_win,
-    as_list(segments.right), "PickerStatusRight", "right", false)  -- cwd: uniform surface
+    as_list(segments.right), "PickerStatusRight", "right", false, aspect)
 end
 
 --- Fine-grained layout reconciliation for in-place picker refresh
@@ -2295,6 +2667,7 @@ function UI:close()
 
   -- iter AP: status bar teardown first (must precede input_win close).
   self:_close_status_bar()
+  self:_close_hint_bar()
 
   -- Close wins.
   for _, w in ipairs({

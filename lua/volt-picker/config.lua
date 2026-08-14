@@ -25,13 +25,13 @@ M.defaults = {
   highlight = {
     sel_bg       = nil,         -- nil → SnacksPickerListCursorLine / Visual
     match_accent = nil,         -- nil → base46 yellow / red / "#e6c384"
-    rail_fg      = "#7fbbb3",   -- left selection bar glyph fg
+    rail_fg      = nil,         -- nil → Workbench/base46 focus accent
     rail_glyph   = "▌ ",        -- 2-cell rail string (1 glyph + 1 space)
     mark_glyph   = "▐",         -- multi-select marker, right-aligned (mirrors the cursor rail)
     mark_fg      = nil,         -- nil → base46 green / "#6cc58c"
   },
   input = {
-    prompt       = "> ",
+    prompt       = " ",
     prompt_hl    = "PickerPrompt",  -- link target controlled via highlights
   },
   display = {

@@ -67,6 +67,7 @@ function M.open(node, ctx, hooks)
   end
 
   local opts = { title = title, snapshot = hooks.snapshot }
+  opts.hints = node.hints
 
   if node.on_confirm then
     opts.on_confirm = wrap_on_confirm(node.on_confirm, ctx)
