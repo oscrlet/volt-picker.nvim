@@ -944,11 +944,17 @@ local function build_session(source, opts)
     set_status               = set_status,
     update_hints             = function(hints) return ui:update_hints(hints) end,
     set_presentation         = function(patch) return ui:set_presentation(patch) end,
-    toggle_preview           = function() return ui:toggle_preview() end,
-    cycle_preview_allocation = function() return ui:cycle_preview_allocation() end,
+    toggle_preview           = function()
+      return ui:_dispatch_presentation_action("toggle_preview")
+    end,
+    cycle_preview_allocation = function()
+      return ui:_dispatch_presentation_action("cycle_allocation")
+    end,
     focus_preview            = function() return ui:focus_preview() end,
     focus_list               = function() return ui:focus_list() end,
-    toggle_preview_focus     = function() return ui:toggle_preview_focus() end,
+    toggle_preview_focus     = function()
+      return ui:_dispatch_presentation_action("toggle_focus")
+    end,
     scroll_preview           = function(delta) return ui:scroll_preview(delta) end,
     -- Returns the currently focused item (mirrors snacks picker:current()).
     -- Used by router.backend's handle-based nav keys (e.g. router_dive)

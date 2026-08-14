@@ -401,9 +401,11 @@ h = picker.open("custom", {
   on_presentation_action = function(action, context)
     action_calls[#action_calls + 1] = action
     state_during_action = h.snapshot().presentation.preview_visible
-    check("presentation action context carries current projection",
-      context.presentation.preview_visible == true
-        and context.mode == "dual" and context.dual == true)
+    if #action_calls == 1 then
+      check("presentation action context carries current projection",
+        context.presentation.preview_visible == true
+          and context.mode == "dual" and context.dual == true)
+    end
     return {
       presentation = {
         preview_available = true, preview_visible = false,
@@ -425,6 +427,8 @@ check("Router-owned key emits toggle_preview intent", action_calls[1] == "toggle
 check("Router-owned key does not reduce before callback", state_during_action == true)
 check("Router response is silently projected", h.snapshot().presentation.preview_visible == false)
 check("Router response refreshes Hint source", h.ui._hints_initial.items[1].key == "<C-p>")
+check("public presentation handle also emits Router intent",
+  h.toggle_preview() and action_calls[2] == "toggle_preview")
 check("dynamic hints preserve hidden state", h.ui.hint_state == "hidden"
   and h.ui.hint_win == nil)
 check("public update_hints is available", h.update_hints and h.update_hints({
