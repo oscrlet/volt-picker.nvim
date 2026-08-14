@@ -8,7 +8,7 @@ cd "$(dirname "$0")/../.."
 
 iters=("$@")
 if [ ${#iters[@]} -eq 0 ]; then
-  iters=(B C E F H1 H2 H3 I J K L M N Q T X AH AK AK_clipboard AL AO AS AV AW AX AY BF BG BH BI BL)
+  iters=(B C E F H1 H2 H3 I J K L M N Q T X AH AK AK_clipboard AL AO AS AV AW AX AY BF BG BH BI BL BP)
 fi
 
 total_pass=0

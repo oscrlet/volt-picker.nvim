@@ -10,7 +10,12 @@
 --   require("volt-picker").open(source, opts)
 --     source ∈ "files" | "grep" | "buffers" | "recent" | "git_files"
 --     opts: cwd, pattern (grep), title, width, height, live (grep), preview,
---           preview_pct, timeout
+--           preview_pct, timeout,
+--           presentation = { preview_available, preview_visible,
+--                            allocation, list_render, focus },
+--           presentation_keys = { toggle_preview=lhs, cycle_allocation=lhs,
+--                                 toggle_focus=lhs, focus_preview=lhs, focus_list=lhs }
+--           on_presentation_change = function(flat_presentation_state)
 
 local api = vim.api
 
@@ -444,6 +449,12 @@ local function build_session(source, opts)
     snacks_format = opts.snacks_format, -- iter BG: drive snacks formatter for this source
     preview_src = build_preview_src,   -- iter AK / C6: "item" | "fn" | nil
     preview_fn  = build_preview_fn,    -- iter BG / C6: dir_peek/node_peek fn | nil
+    presentation = opts.presentation
+      or (type(opts.snapshot) == "table" and opts.snapshot.presentation or nil),
+    presentation_keys = opts.presentation_keys,
+    on_presentation_change = opts.on_presentation_change,
+    on_presentation_action = opts.on_presentation_action,
+    on_presentation_context = opts.on_presentation_context,
     -- iter AP: status = { left, right }. A function is resolved at open.
     status          = type(opts.status) == "function" and opts.status() or opts.status,
     status_position = opts.status_position,
@@ -912,6 +923,7 @@ local function build_session(source, opts)
       pattern    = pat,
       cursor_idx = ui.cursor,
       top        = ui.top,
+      presentation = ui.get_presentation and ui:get_presentation() or nil,
     }
   end
 
@@ -930,6 +942,14 @@ local function build_session(source, opts)
     refresh                  = refresh,
     snapshot                 = snapshot,
     set_status               = set_status,
+    update_hints             = function(hints) return ui:update_hints(hints) end,
+    set_presentation         = function(patch) return ui:set_presentation(patch) end,
+    toggle_preview           = function() return ui:toggle_preview() end,
+    cycle_preview_allocation = function() return ui:cycle_preview_allocation() end,
+    focus_preview            = function() return ui:focus_preview() end,
+    focus_list               = function() return ui:focus_list() end,
+    toggle_preview_focus     = function() return ui:toggle_preview_focus() end,
+    scroll_preview           = function(delta) return ui:scroll_preview(delta) end,
     -- Returns the currently focused item (mirrors snacks picker:current()).
     -- Used by router.backend's handle-based nav keys (e.g. router_dive)
     -- that need the focused row without going through the item-action path.
@@ -1599,8 +1619,27 @@ function M.update_session(source, opts)
   s.state.finder_done = false
   pcall(function() s.matcher:abort() end)
 
-  -- 2. Layout reconcile (preview on/off).
-  pcall(function() s.ui:reconcile({ preview = opts.preview }) end)
+  -- 2. Presentation-aware layout reconcile. Router-owned semantic state wins
+  -- when supplied; a snapshot is only a fallback for standalone restoration.
+  -- Legacy callers without presentation continue through the boolean seam.
+  local requested_presentation = opts.presentation
+    or (type(opts.snapshot) == "table" and opts.snapshot.presentation or nil)
+  s.ui._on_presentation_change = opts.on_presentation_change
+  s.ui._on_presentation_action = opts.on_presentation_action
+  s.ui._on_presentation_context = opts.on_presentation_context
+  if requested_presentation and s.ui.set_presentation then
+    -- Reflow may mount a Preview window, but content ownership is swapped in
+    -- step 2b below. Suppress the old node's expensive renderer; step 10
+    -- renders once with the new preview_fn/preview_src.
+    s.ui._suspend_preview_render = true
+    pcall(function() s.ui:set_presentation(requested_presentation, { silent = true }) end)
+    s.ui._suspend_preview_render = false
+  else
+    pcall(function() s.ui:reconcile({ preview = opts.preview }) end)
+  end
+  if opts.presentation_keys ~= nil or opts.presentation ~= nil then
+    pcall(function() s.ui:update_presentation_keymaps(opts.presentation_keys or {}) end)
+  end
 
   -- 2b. Sync preview function + source pointer onto the UI. UI:_render_preview
   -- branches on self.preview_fn / self.preview_src; without explicit
@@ -1635,6 +1674,10 @@ function M.update_session(source, opts)
     local segs = type(opts.status) == "function" and opts.status() or opts.status
     pcall(function() s.ui:set_status(segs) end)
   end
+  if opts.hints and s.ui.update_hints then
+    pcall(function() s.ui:update_hints(opts.hints) end)
+  end
+  pcall(function() s.ui:_sync_presentation_context() end)
 
   -- 4. Keymaps swap. opts.actions is the picker's flat action list (router
   -- shape) which gets bound directly per-action by build_session — for

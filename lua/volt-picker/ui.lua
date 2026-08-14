@@ -147,7 +147,8 @@ local function setup_highlights()
   -- ── 3-tier surface palette (iter Q/S) ──
   -- input  : mid raised (base46 one_bg)
   -- list   : sink, deepest (base46 darker_black)
-  -- preview: more raised, distinct from input (base46 one_bg2)
+  -- preview: subordinate read-only well (WorkbenchSurfaceSunken when the
+  -- host visual language provides it; legacy themes keep one_bg2 fallback)
   --
   -- Lookup chain per pane: SnacksPicker* → base46 token → Normal/NormalFloat.
   -- Iter S adds the base46 middle fallback so NvChad users get 3-tier
@@ -182,7 +183,11 @@ local function setup_highlights()
 
   tier_hl("PickerInputBg",   "SnacksPickerInput",   "one_bg",       "NormalFloat")
   tier_hl("PickerListBg",    "SnacksPickerList",    "darker_black", "Normal")
-  tier_hl("PickerPreviewBg", "SnacksPickerPreview", "one_bg2",      "NormalFloat")
+  if hl_exists("WorkbenchSurfaceSunken") then
+    api.nvim_set_hl(0, "PickerPreviewBg", { link = "WorkbenchSurfaceSunken" })
+  else
+    tier_hl("PickerPreviewBg", "SnacksPickerPreview", "one_bg2", "NormalFloat")
+  end
 
   -- The "> " prompt glyph.
   api.nvim_set_hl(0, "PickerPrompt", { link = "String", default = true })
@@ -370,6 +375,11 @@ local function setup_highlights()
   set_blended_border("PickerInputBorder",   "PickerInputBg")
   set_blended_border("PickerListBorder",    "PickerListBg")
   set_blended_border("PickerPreviewBorder", "PickerPreviewBg")
+  do
+    local preview_bg = resolve_bg("PickerPreviewBg")
+    api.nvim_set_hl(0, "PickerPreviewBorderFocus", { fg = focus_fg, bg = preview_bg })
+    api.nvim_set_hl(0, "PickerPreviewHeader", { link = "PickerStatusLeft" })
+  end
 end
 setup_highlights()
 
@@ -514,6 +524,48 @@ end
 local UI = {}
 UI.__index = UI
 
+local PRESENTATION_ALLOCATIONS = { list = true, balanced = true, preview = true }
+local PRESENTATION_LIST_RENDERS = { full = true, compact = true }
+local PRESENTATION_FOCUS = { list = true, preview = true }
+
+local function normalize_presentation(opts, preview_default)
+  local requested = type(opts.presentation) == "table" and opts.presentation or {}
+  local available = requested.preview_available ~= false
+  local visible = requested.preview_visible
+  if visible == nil then visible = preview_default ~= false end
+  local allocation = PRESENTATION_ALLOCATIONS[requested.allocation]
+      and requested.allocation or "balanced"
+  local list_render = PRESENTATION_LIST_RENDERS[requested.list_render]
+      and requested.list_render or (allocation == "preview" and "compact" or "full")
+  visible = available and visible == true
+  local focus = PRESENTATION_FOCUS[requested.focus] and requested.focus or "list"
+  if not available or not visible then focus = "list" end
+  return {
+    preview_available = available,
+    preview_visible = visible,
+    allocation = allocation,
+    list_render = list_render,
+    focus = focus,
+  }
+end
+
+local function allocation_pct(allocation)
+  return ({ list = 0.28, balanced = 0.50, preview = 0.77 })[allocation] or 0.50
+end
+
+local function responsive_mode(columns)
+  if columns < 60 then return "fullscreen" end
+  if columns < 90 then return "single" end
+  return "dual"
+end
+
+local function screen_width_cap(columns)
+  columns = math.max(1, tonumber(columns) or 1)
+  -- Keep the four-column breathing room whenever the grid can afford it,
+  -- but never manufacture a 40-column minimum wider than the actual screen.
+  return math.max(1, columns - math.min(4, columns - 1))
+end
+
 function M.new(opts)
   opts = opts or {}
   -- iter AB: usable vertical area excludes cmdline + global statusline.
@@ -523,7 +575,7 @@ function M.new(opts)
   local cmd_rows        = math.max(1, vim.o.cmdheight or 1)
   local usable_lines    = math.max(12, vim.o.lines - cmd_rows - statusline_rows)
 
-  local screen_w_cap = math.max(40, vim.o.columns - 4)
+  local screen_w_cap = screen_width_cap(vim.o.columns)
   local screen_h_cap = math.max(12, usable_lines - 4)
   -- Layout sources: opts (per-call) > config.layout (setup) > computed default.
   local cfg_w = opt("layout.width",  nil)
@@ -549,9 +601,18 @@ function M.new(opts)
   --   preview: right column, full bounding-box height.
   local cfg_preview     = opt("layout.preview",     true)
   local cfg_preview_pct = opt("layout.preview_pct", 0.5)
-  local preview_enabled = (opts.preview ~= false) and (cfg_preview ~= false)
-  if opts.preview == false then preview_enabled = false end
-  local preview_pct = opts.preview_pct or cfg_preview_pct or 0.5
+  local presentation = normalize_presentation(opts,
+    (opts.preview ~= false) and (cfg_preview ~= false))
+  -- Explicit presentation opts opt into the responsive projection. Legacy
+  -- callers retain the historical dual-pane behavior until they adopt the
+  -- semantic state API.
+  local mode = type(opts.presentation) == "table"
+      and responsive_mode(vim.o.columns) or "dual"
+  local preview_enabled = presentation.preview_visible and mode == "dual"
+  if type(opts.presentation) ~= "table" and opts.preview == false then preview_enabled = false end
+  local preview_pct = opts.preview_pct
+    or (type(opts.presentation) == "table" and allocation_pct(presentation.allocation))
+    or cfg_preview_pct or 0.5
   -- iter S geometry fix: borders consume 2 cells per pane visually; the
   -- "gap" between adjacent panes is the cells BETWEEN borders. Solve
   -- for left_w / right_w given a 2-cell visible horizontal gap:
@@ -565,7 +626,7 @@ function M.new(opts)
     left_w  = math.max(8, budget - right_w)
   else
     right_w = 0
-    left_w  = total_width - 2  -- subtract input/list own border budget
+    left_w  = math.max(1, total_width - 2)  -- subtract input/list own border budget
   end
 
   -- iter W: no pane labels (content self-explanatory). Layout:
@@ -580,6 +641,7 @@ function M.new(opts)
   local self = setmetatable({
     -- geometry
     total_width    = total_width,
+    preferred_width = opts.width or cfg_w,
     height         = height,
     width          = left_w,           -- left column content width (input + list)
     left_w         = left_w,
@@ -588,6 +650,13 @@ function M.new(opts)
     preview_enabled = preview_enabled,
     preview_pct    = preview_pct,
     preview_width  = right_w,
+    presentation   = presentation,
+    responsive_mode = mode,
+    responsive_enabled = type(opts.presentation) == "table",
+    presentation_keys = opts.presentation_keys,
+    _on_presentation_change = opts.on_presentation_change,
+    _on_presentation_action = opts.on_presentation_action,
+    _on_presentation_context = opts.on_presentation_context,
     visible_count  = visible_count,
     xpad           = 1,                -- volt's left padding (extmark offset)
     inner_pad      = 2,
@@ -658,6 +727,313 @@ function M.new(opts)
   return self
 end
 
+function UI:get_presentation()
+  return vim.deepcopy(self.presentation)
+end
+
+function UI:_presentation_widths()
+  if self.responsive_mode ~= "dual" then return math.max(1, self.total_width - 2), 0 end
+  if not self.presentation.preview_visible then return math.max(1, self.total_width - 2), 0 end
+  local budget = math.max(16, self.total_width - 6)
+  local right = math.max(8,
+    math.min(budget - 8, math.floor(budget * allocation_pct(self.presentation.allocation))))
+  return budget - right, right
+end
+
+function UI:_unmount_preview()
+  self._preview_pending_item = nil
+  self._preview_last_key = nil
+  if self.preview_win and api.nvim_win_is_valid(self.preview_win) then
+    pcall(api.nvim_win_close, self.preview_win, true)
+  end
+  if self.preview_buf and api.nvim_buf_is_valid(self.preview_buf) then
+    pcall(api.nvim_buf_delete, self.preview_buf, { force = true })
+  end
+  self.preview_win, self.preview_buf = nil, nil
+  self.preview_enabled = false
+end
+
+function UI:scroll_preview(delta)
+  if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then return false end
+  delta = tonumber(delta) or 0
+  if delta == 0 then return true end
+  local motion = tostring(math.abs(delta)) .. (delta > 0 and "j" or "k")
+  pcall(api.nvim_win_call, self.preview_win, function() vim.cmd("normal! " .. motion) end)
+  return true
+end
+
+function UI:toggle_preview_focus()
+  if self.presentation.focus == "preview" then return self:focus_list() end
+  return self:focus_preview()
+end
+
+function UI:_install_preview_buffer_keymaps()
+  if not (self.preview_buf and api.nvim_buf_is_valid(self.preview_buf)) then return end
+  local opts = { buffer = self.preview_buf, nowait = true, silent = true }
+  vim.keymap.set("n", "j", function() self:scroll_preview(1) end, opts)
+  vim.keymap.set("n", "k", function() self:scroll_preview(-1) end, opts)
+  vim.keymap.set("n", "<PageDown>", function() self:scroll_preview(
+    math.max(1, api.nvim_win_get_height(self.preview_win) - 2)) end, opts)
+  vim.keymap.set("n", "<PageUp>", function() self:scroll_preview(
+    -math.max(1, api.nvim_win_get_height(self.preview_win) - 2)) end, opts)
+  vim.keymap.set("n", "<Esc>", function() self:focus_list() end,
+    vim.tbl_extend("force", opts, { desc = "Picker return to List" }))
+  self:_install_presentation_keymaps_for(self.preview_buf)
+end
+
+local PRESENTATION_ACTIONS = {
+  toggle_preview = "toggle_preview",
+  cycle_allocation = "cycle_preview_allocation",
+  toggle_focus = "toggle_preview_focus",
+  focus_preview = "focus_preview",
+  focus_list = "focus_list",
+}
+
+local ROUTER_OWNED_ACTIONS = {
+  toggle_preview = true,
+  cycle_allocation = true,
+  toggle_focus = true,
+}
+
+function UI:_presentation_context()
+  return {
+    presentation = self:get_presentation(),
+    mode = self.responsive_mode,
+    dual = self.responsive_mode == "dual",
+    focusable = self.presentation.preview_available == true,
+    item = self:get_selected(),
+  }
+end
+
+function UI:_apply_presentation_response(response)
+  if type(response) ~= "table" then return false end
+  local projection = type(response.presentation) == "table"
+      and response.presentation or response
+  local applied = self:set_presentation(projection, { silent = true })
+  if response.hints ~= nil then self:update_hints(response.hints) end
+  return applied
+end
+
+function UI:_sync_presentation_context()
+  if not self._on_presentation_context then return true end
+  local ok, response = pcall(self._on_presentation_context, self:_presentation_context())
+  if not ok then return false end
+  return self:_apply_presentation_response(response)
+end
+
+function UI:_dispatch_presentation_action(action)
+  if self._on_presentation_action and ROUTER_OWNED_ACTIONS[action] then
+    local ok, response = pcall(
+      self._on_presentation_action, action, self:_presentation_context())
+    if not ok then return false end
+    return self:_apply_presentation_response(response)
+  end
+  local method = PRESENTATION_ACTIONS[action]
+  return method and self[method](self) or false
+end
+
+function UI:_install_presentation_keymaps_for(buf)
+  if not (buf and api.nvim_buf_is_valid(buf)) then return end
+  for action, key in pairs(self.presentation_keys or {}) do
+    if PRESENTATION_ACTIONS[action] and type(key) == "string" and key ~= "" then
+      vim.keymap.set({ "i", "n" }, key, function()
+        self:_dispatch_presentation_action(action)
+      end,
+        { buffer = buf, nowait = true, silent = true, desc = "Picker " .. action })
+      self._installed_presentation_keys = self._installed_presentation_keys or {}
+      self._installed_presentation_keys[key] = true
+    end
+  end
+end
+
+function UI:update_presentation_keymaps(keys)
+  for key in pairs(self._installed_presentation_keys or {}) do
+    for _, buf in ipairs({ self.input_buf, self.preview_buf }) do
+      if buf and api.nvim_buf_is_valid(buf) then
+        for _, mode in ipairs({ "i", "n" }) do
+          pcall(vim.keymap.del, mode, key, { buffer = buf })
+        end
+      end
+    end
+  end
+  self._installed_presentation_keys = {}
+  self.presentation_keys = keys or {}
+  self:_install_presentation_keymaps_for(self.input_buf)
+  self:_install_presentation_keymaps_for(self.preview_buf)
+end
+
+local function identity_target(item)
+  if not item then return "Preview" end
+  local target = tostring(item.file or item.path or item.text or "Preview")
+  target = target:gsub("\\", "/"):gsub("/+$", "")
+  target = target ~= "" and target or tostring(item.text or "Preview")
+  if type(item.pos) == "table" then
+    target = target .. ":" .. tostring(item.pos[1] or 0)
+      .. ":" .. tostring(item.pos[2] or 0)
+  end
+  return target
+end
+
+function UI:_shortest_unique_identity(item)
+  local target = identity_target(item)
+  local parts = vim.split(target, "/", { plain = true, trimempty = true })
+  if #parts <= 1 then return target end
+  for depth = 1, #parts do
+    local suffix = table.concat(parts, "/", #parts - depth + 1, #parts)
+    local collisions = 0
+    for _, entry in ipairs(self.matched or {}) do
+      local other = identity_target(entry.item)
+      if other == suffix or other:sub(-#suffix - 1) == "/" .. suffix then
+        collisions = collisions + 1
+      end
+    end
+    if collisions <= 1 then return suffix end
+  end
+  return target
+end
+
+function UI:_preview_identity(item)
+  return self:_shortest_unique_identity(item)
+end
+
+function UI:_update_preview_chrome(item)
+  if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then return end
+  local focused = self.presentation.focus == "preview"
+  vim.wo[self.preview_win].winhl = table.concat({
+    "Normal:PickerPreviewBg",
+    "FloatBorder:" .. (focused and "PickerPreviewBorderFocus" or "PickerPreviewBorder"),
+    "SignColumn:PickerPreviewBg",
+  }, ",")
+  local identity = self:_preview_identity(item):gsub("%%", "%%%%")
+  vim.wo[self.preview_win].winbar = "%#PickerPreviewHeader#  Preview  %*%#Comment#·  "
+    .. identity .. "  %*"
+end
+
+function UI:_reflow_presentation()
+  if not (self.input_win and api.nvim_win_is_valid(self.input_win)
+      and self.list_win and api.nvim_win_is_valid(self.list_win)) then return false end
+  local input_pos = api.nvim_win_get_position(self.input_win)
+  local list_pos = api.nvim_win_get_position(self.list_win)
+  local origin_col = math.max(0, math.floor((vim.o.columns - self.total_width) / 2))
+  local left_w, right_w = self:_presentation_widths()
+  api.nvim_win_set_config(self.input_win, {
+    relative = "editor", row = input_pos[1], col = origin_col, width = left_w,
+    height = 1, style = "minimal", border = self.border,
+  })
+  api.nvim_win_set_config(self.list_win, {
+    relative = "editor", row = list_pos[1], col = origin_col, width = left_w,
+    height = self.list_content_h, style = "minimal", border = self.border,
+  })
+  self.left_w, self.width = left_w, left_w
+  self.right_w, self.preview_width = right_w, right_w
+  local single_preview = self.responsive_mode ~= "dual"
+    and self.presentation.preview_visible and self.presentation.focus == "preview"
+  if right_w == 0 and not single_preview then
+    self:_unmount_preview()
+  else
+    local preview_width = single_preview and left_w or right_w
+    local preview_col = single_preview and origin_col or (origin_col + left_w + 4)
+    local preview_row = single_preview and list_pos[1] or input_pos[1]
+    local preview_height = single_preview and self.list_content_h or math.max(1, self.height - 2)
+    if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then
+      self.preview_buf, self.preview_win = self:_create_preview_win(
+        preview_width, preview_row, preview_col, preview_height)
+      self:_install_preview_buffer_keymaps()
+    else
+      api.nvim_win_set_config(self.preview_win, {
+        relative = "editor", row = preview_row, col = preview_col, width = preview_width,
+        height = preview_height, style = "minimal", border = self.border,
+      })
+    end
+    self.preview_enabled = true
+    self._preview_last_key = nil
+    self:_update_preview_chrome(self:get_selected())
+  end
+  self:redraw()
+  if self._reflow_chrome then self:_reflow_chrome() end
+  if self.presentation.preview_visible and not self._suspend_preview_render then
+    self:set_preview(self:get_selected())
+  end
+  return true
+end
+
+function UI:set_presentation(patch, control)
+  if type(patch) ~= "table" then return false end
+  control = control or {}
+  local previous = self.presentation
+  local next_state = vim.tbl_extend("force", self.presentation, patch)
+  if patch.allocation ~= nil and not PRESENTATION_ALLOCATIONS[patch.allocation] then return false end
+  if patch.list_render ~= nil and not PRESENTATION_LIST_RENDERS[patch.list_render] then return false end
+  if patch.focus ~= nil and not PRESENTATION_FOCUS[patch.focus] then return false end
+  if patch.preview_available ~= nil then
+    next_state.preview_available = patch.preview_available == true
+  end
+  if patch.preview_visible ~= nil then next_state.preview_visible = patch.preview_visible == true end
+  if not next_state.preview_available then next_state.preview_visible = false end
+  if not next_state.preview_visible and next_state.focus == "preview" then
+    next_state.focus = "list"
+  end
+  if patch.allocation ~= nil and patch.list_render == nil then
+    next_state.list_render = patch.allocation == "preview" and "compact" or "full"
+  end
+  local changed = false
+  for _, field in ipairs({
+    "preview_available", "preview_visible", "allocation", "list_render", "focus",
+  }) do
+    if previous[field] ~= next_state[field] then changed = true; break end
+  end
+  if not changed then return true end
+  self.presentation = next_state
+  local ok = self:_reflow_presentation()
+  local applied = ok and self:_apply_presentation_focus()
+  if applied and not control.silent and self._on_presentation_change then
+    pcall(self._on_presentation_change, self:get_presentation())
+  end
+  return applied
+end
+
+function UI:toggle_preview()
+  if not self.presentation.preview_available then return false end
+  if self.responsive_mode ~= "dual" then
+    if self.presentation.focus == "preview" then
+      return self:set_presentation({ preview_visible = false, focus = "list" })
+    end
+    return self:set_presentation({ preview_visible = true, focus = "preview" })
+  end
+  return self:set_presentation({ preview_visible = not self.presentation.preview_visible })
+end
+
+function UI:cycle_preview_allocation()
+  local next_value = ({ list = "balanced", balanced = "preview", preview = "list" })
+    [self.presentation.allocation] or "balanced"
+  return self:set_presentation({ allocation = next_value })
+end
+
+function UI:focus_preview()
+  if not self.presentation.preview_available or not self.presentation.preview_visible then return false end
+  return self:set_presentation({ focus = "preview" })
+end
+
+function UI:focus_list()
+  return self:set_presentation({ focus = "list" })
+end
+
+function UI:_apply_presentation_focus()
+  self:_update_preview_chrome(self:get_selected())
+  if self.presentation.focus == "preview" then
+    if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then return false end
+    pcall(vim.cmd, "stopinsert")
+    pcall(api.nvim_set_current_win, self.preview_win)
+    return api.nvim_get_current_win() == self.preview_win
+  end
+  if self.input_win and api.nvim_win_is_valid(self.input_win) then
+    pcall(api.nvim_set_current_win, self.input_win)
+    pcall(vim.cmd, "startinsert")
+    return true
+  end
+  return false
+end
+
 -- ─── Section builders ─────────────────────────────────────────────────────────
 
 function UI:_inner_w()
@@ -678,6 +1054,9 @@ function UI:_build_item_content_row(entry, is_sel)
   local positions = entry.positions or {}
   local text = item.text or ""
   local name, dir = basename(text)
+  if item._volt_identity_label then
+    name, dir = item._volt_identity_label, ""
+  end
   local name_offset = (dir ~= "" and (#dir + 2)) or 1
 
   -- iter AA: full-block selection. On sel row, fillers + match hl swap
@@ -954,6 +1333,14 @@ end
 function UI:_build_item_row(entry, sel)
   local item = entry.item
   local marked = self:is_marked(item)
+  -- Preview-heavy allocation keeps the list as a spatial index: icon plus
+  -- the shortest stable identity. Deliberately bypass rich/custom formatters
+  -- so paths, line excerpts and badges cannot consume the narrow column.
+  if self.presentation and self.presentation.list_render == "compact" then
+    local compact_item = vim.tbl_extend("force", {}, item)
+    compact_item._volt_identity_label = self:_shortest_unique_identity(item)
+    return self:_build_item_content_row({ item = compact_item, positions = {} }, sel)
+  end
   if self.format then
     local ok, raw = pcall(self.format, item, sel)
     if ok and type(raw) == "table" then
@@ -1383,6 +1770,7 @@ function UI:_render_preview(item)
   if not self.preview_enabled then return end
   if not (self.preview_buf and api.nvim_buf_is_valid(self.preview_buf)) then return end
   if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then return end
+  self:_update_preview_chrome(item)
 
   -- iter AI: preview is read-only. Lift `modifiable` only briefly to swap
   -- content, then lock + flag readonly + nomodified so any input attempt
@@ -1672,16 +2060,6 @@ function UI:_install_keymaps()
   map({ "i", "n" }, "<C-d>",   function() self:scroll(self.visible_count) end)
   map({ "i", "n" }, "<C-u>",   function() self:scroll(-self.visible_count) end)
 
-  -- iter AJ: scroll preview without leaving input focus.
-  local function scroll_preview(motion)
-    if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then return end
-    pcall(api.nvim_win_call, self.preview_win, function()
-      vim.cmd("normal! " .. motion)
-    end)
-  end
-  map({ "i", "n" }, "<C-f>",   function() scroll_preview("\6") end)  -- <C-f>
-  map({ "i", "n" }, "<C-b>",   function() scroll_preview("\2") end)  -- <C-b>
-
   map("n", "j", function() self:move(1) end)
   map("n", "k", function() self:move(-1) end)
 
@@ -1703,6 +2081,7 @@ function UI:_install_keymaps()
   if toggle_key and toggle_key ~= "" then
     map({ "i", "n" }, toggle_key, function() self:toggle_hint_labels() end)
   end
+  self:_install_presentation_keymaps_for(self.input_buf)
 end
 
 --- iter BL: re-installable keymap binding for in-place picker refresh.
@@ -1813,13 +2192,30 @@ function UI:_install_input_autocmds()
   api.nvim_create_autocmd("WinEnter", {
     callback = function()
       local cur = api.nvim_get_current_win()
-      if cur == self.list_win or cur == self.preview_win then
+      local preview_is_target = cur == self.preview_win
+        and self.presentation and self.presentation.focus == "preview"
+      if cur == self.list_win or (cur == self.preview_win and not preview_is_target) then
         if self.input_win and api.nvim_win_is_valid(self.input_win) then
           pcall(api.nvim_set_current_win, self.input_win)
         end
       end
     end,
   })
+
+  if self.responsive_enabled then
+    self._responsive_autocmd = api.nvim_create_autocmd("VimResized", {
+      callback = function()
+        if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then return end
+        self.responsive_mode = responsive_mode(vim.o.columns)
+        local cap = screen_width_cap(vim.o.columns)
+        self.total_width = math.min(
+          self.preferred_width or math.max(120, math.floor(vim.o.columns * 0.8)), cap)
+        self:_reflow_presentation()
+        self:_apply_presentation_focus()
+        self:_sync_presentation_context()
+      end,
+    })
+  end
 end
 
 --- Internal: create the preview buf+win and apply the standard preview
@@ -1865,6 +2261,11 @@ function UI:_create_preview_win(width, row, col, height)
   pcall(function()
     vim.wo[win].number = true
     vim.wo[win].numberwidth = 4
+  end)
+  vim.schedule(function()
+    if self.preview_buf == buf and api.nvim_buf_is_valid(buf) then
+      self:_install_preview_buffer_keymaps()
+    end
   end)
   return buf, win
 end
@@ -1988,6 +2389,11 @@ function UI:open()
   self:redraw_input()
   self:_apply_sel_bg()
 
+  -- Project explicit presentation state after the stable Input/List
+  -- container exists. Single-region modes mount Preview as an overlay page;
+  -- they never need to destroy the container windows.
+  if self.responsive_mode ~= "dual" then self:_reflow_presentation() end
+
   -- iter AP: status bar (statusline-style). Opens above (or below)
   -- the picker frame when opts.status is provided at construction.
   if type(self._status_initial) == "table" then
@@ -1998,16 +2404,19 @@ function UI:open()
 
   self:_install_keymaps()
   self:_install_input_autocmds()
+  self:_sync_presentation_context()
 
   -- ── Cursor & insert mode on input float (lnum 1 — single content row) ──
   local init_col = self.input_lead + #(self.prompt or "")
-  pcall(vim.cmd, "startinsert")
   pcall(api.nvim_win_set_cursor, self.input_win, { 1, init_col })
+  self:_apply_presentation_focus()
   vim.schedule(function()
     if self.input_win and api.nvim_win_is_valid(self.input_win) then
-      pcall(api.nvim_set_current_win, self.input_win)
-      pcall(vim.cmd, "startinsert")
       pcall(api.nvim_win_set_cursor, self.input_win, { 1, init_col })
+      -- Preserve restored semantic focus after all open-time scheduled work.
+      -- The historical unconditional input focus silently disagreed with
+      -- snapshot.presentation.focus="preview".
+      self:_apply_presentation_focus()
     end
   end)
 end
@@ -2227,6 +2636,35 @@ function UI:toggle_hint_labels()
   return self:cycle_hint_state()
 end
 
+--- Replace Hint content without changing the user's disclosure state.
+--- Router uses this after presentation transitions to add/remove the P/E/N
+--- affordances while hidden stays hidden and an open Rail redraws in place.
+function UI:update_hints(hints)
+  if type(hints) ~= "table" then return false end
+  local state = self.hint_state or "hidden"
+  self._hints_initial = vim.deepcopy(hints)
+  if hints.placement == "left" then
+    if state == "toggle" or state == "extend" then
+      self:_render_hint_rail(state == "extend")
+    else
+      self:_close_hint_body()
+      self:_close_hint_header()
+    end
+    self.hint_state = state
+    self.hint_labels_visible = state == "extend"
+    return true
+  end
+
+  -- Non-Rail placements have no three-state disclosure surface. Rebuild
+  -- their bar while retaining the semantic state for a later return to left.
+  self:_close_hint_body()
+  self:_close_hint_header()
+  self:_open_hint_bar()
+  self.hint_state = state
+  self.hint_labels_visible = state == "extend"
+  return true
+end
+
 function UI:_open_hint_bar()
   local hints = self._hints_initial
   if hints and hints.placement == "left" and self.input_win then
@@ -2385,7 +2823,7 @@ function UI:_open_status_bar()
   if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then return end
   if self.status_left_win and api.nvim_win_is_valid(self.status_left_win) then return end
   self.status_left_win,  self.status_left_buf,  self.status_left_ns  = open_side_win(self, "left")
-  if self.preview_enabled then
+  if self.preview_enabled and self.responsive_mode == "dual" then
     self.status_right_win, self.status_right_buf, self.status_right_ns = open_side_win(self, "right")
   end
 end
@@ -2553,6 +2991,7 @@ end
 ---   array of strings / chip dicts       → multiple pills with gaps
 function UI:set_status(segments)
   segments = segments or {}
+  self._status_current = vim.deepcopy(segments)
   local aspect = self._hints_initial and tonumber(self._hints_initial.cell_aspect) or nil
   -- The shelf has no border while the query float retains an invisible,
   -- background-coloured border as optical padding. Match screen columns,
@@ -2563,6 +3002,40 @@ function UI:set_status(segments)
     self.input_lead + query_frame_inset)
   render_pills(self.status_right_buf, self.status_right_ns, self.status_right_win,
     as_list(segments.right), "PickerStatusRight", "right", false, aspect)
+end
+
+function UI:_reflow_chrome()
+  local function place(side, win)
+    if not (win and api.nvim_win_is_valid(win)) then return end
+    local g = side_geometry(self, side)
+    if not g then return end
+    local cfg = api.nvim_win_get_config(win)
+    api.nvim_win_set_config(win, {
+      relative = "editor", row = g.row, col = g.col, width = g.width,
+      height = cfg.height, style = "minimal", border = "none", focusable = false,
+      zindex = cfg.zindex, noautocmd = true,
+    })
+  end
+  place("left", self.status_left_win)
+  if self.responsive_mode == "dual" and self.preview_enabled then
+    if self.status_left_win and api.nvim_win_is_valid(self.status_left_win)
+        and not (self.status_right_win and api.nvim_win_is_valid(self.status_right_win)) then
+      self.status_right_win, self.status_right_buf, self.status_right_ns = open_side_win(self, "right")
+    end
+    place("right", self.status_right_win)
+  elseif self.status_right_win or self.status_right_buf then
+    if self.status_right_win and api.nvim_win_is_valid(self.status_right_win) then
+      pcall(api.nvim_win_close, self.status_right_win, true)
+    end
+    if self.status_right_buf and api.nvim_buf_is_valid(self.status_right_buf) then
+      pcall(api.nvim_buf_delete, self.status_right_buf, { force = true })
+    end
+    self.status_right_win, self.status_right_buf, self.status_right_ns = nil, nil, nil
+  end
+  if self._status_current then self:set_status(self._status_current) end
+  if self.hint_state == "toggle" or self.hint_state == "extend" then
+    self:_render_hint_rail(self.hint_state == "extend")
+  end
 end
 
 --- Fine-grained layout reconciliation for in-place picker refresh
@@ -2655,6 +3128,10 @@ end
 
 function UI:close()
   self._preview_pending_item = nil
+  if self._responsive_autocmd then
+    pcall(api.nvim_del_autocmd, self._responsive_autocmd)
+    self._responsive_autocmd = nil
+  end
 
   -- Clear extmark namespaces.
   if self.input_buf and api.nvim_buf_is_valid(self.input_buf) and self.input_ns then
