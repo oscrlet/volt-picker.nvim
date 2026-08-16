@@ -76,6 +76,28 @@ check("parent picker still alive after stay action",
 check("parent input_win still valid after stay action",
   api.nvim_win_is_valid(parent_input_win))
 
+-- A standalone picker may move focus into Preview before invoking its native
+-- Action Menu (for example through a remapped/public launcher). Closing the
+-- transient menu must restore both that physical owner and normal mode.
+check("standalone parent can focus Preview before Action Menu", h.focus_preview()
+  and api.nvim_get_current_win() == h.ui.preview_win)
+local parent_preview_win = h.ui.preview_win
+pcall(mp.callback)
+vim.wait(200)
+local preview_owner_cr = vim.fn.maparg("<CR>", "i", false, true)
+pcall(preview_owner_cr.callback)
+vim.wait(300, function() return stay_fired == 2 end, 10)
+check("native Action Menu restores previous Preview owner",
+  h.ui.presentation.focus == "preview"
+    and api.nvim_get_current_win() == parent_preview_win,
+  vim.inspect({
+    current = api.nvim_get_current_win(), input = h.ui.input_win,
+    preview = parent_preview_win, semantic = h.ui.presentation.focus,
+  }))
+check("native Action Menu restores Preview normal mode",
+  vim.fn.mode():sub(1, 1) ~= "i", "mode=" .. vim.fn.mode())
+h.focus_list()
+
 -- Trigger <C-]> again, this time pick the refresh action by moving down.
 pcall(maparg("<C-]>").callback)
 vim.wait(200)

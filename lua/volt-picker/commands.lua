@@ -23,14 +23,15 @@ local function open(source, opts)
     return
   end
   opts = opts or {}
+  opts.source_root = picker.source_root(source, opts)
   -- Status chip: these commands open the picker directly (not via router,
   -- which supplies its own breadcrumb status), so seed a statusline-style
-  -- chip — left = source label, right = cwd — matching the router path.
+  -- chip — left = source label, right = semantic source root — matching the
+  -- router path (notably Git root for git_files).
   if opts.status == nil then
-    local cwd = opts.cwd or vim.fn.getcwd()
     opts.status = {
       left  = LABELS[source] or source,
-      right = vim.fn.fnamemodify(cwd, ":~"),
+      right = vim.fn.fnamemodify(opts.source_root, ":~"),
     }
   end
   picker.open(source, opts)

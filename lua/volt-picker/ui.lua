@@ -568,6 +568,8 @@ end
 
 function M.new(opts)
   opts = opts or {}
+  local origin_row = type(opts.origin) == "table" and tonumber(opts.origin.row) or nil
+  local origin_col = type(opts.origin) == "table" and tonumber(opts.origin.col) or nil
   -- iter AB: usable vertical area excludes cmdline + global statusline.
   -- Without this correction, centering against vim.o.lines visually
   -- shifts the picker upward (cmdline eats screen-bottom rows).
@@ -650,6 +652,8 @@ function M.new(opts)
     preview_enabled = preview_enabled,
     preview_pct    = preview_pct,
     preview_width  = right_w,
+    origin         = origin_row and origin_col
+      and { row = origin_row, col = origin_col } or nil,
     presentation   = presentation,
     responsive_mode = mode,
     responsive_enabled = type(opts.presentation) == "table",
@@ -681,6 +685,7 @@ function M.new(opts)
     -- (zoxide) + router-layer menu items get the same preview as snacks.
     preview_fn     = opts.preview_fn,
     preview_src    = opts.preview_src,   -- "item" → read item.preview.{text,ft}; else file path
+    source_root    = opts.source_root and vim.fs.normalize(opts.source_root) or nil,
     -- iter AP: status bar (statusline-style, top or bottom of picker).
     -- nil = disabled. Shape: { left = string|chip, right = string|chip }.
     _status_initial = opts.status,
@@ -810,7 +815,7 @@ function UI:_apply_presentation_response(response)
   local projection = type(response.presentation) == "table"
       and response.presentation or response
   local applied = self:set_presentation(projection, { silent = true })
-  if response.hints ~= nil then self:update_hints(response.hints) end
+  if applied and response.hints ~= nil then self:update_hints(response.hints) end
   return applied
 end
 
@@ -893,6 +898,24 @@ function UI:_shortest_unique_identity(item)
 end
 
 function UI:_preview_identity(item)
+  local path = item and (item.file or item.path)
+  if self.source_root and path then
+    local root = self.source_root:gsub("/+$", "")
+    local target = vim.fs.normalize(tostring(path)):gsub("/+$", "")
+    local relative
+    if target == root then
+      relative = vim.fs.basename(target)
+    elseif target:sub(1, #root + 1) == root .. "/" then
+      relative = target:sub(#root + 2)
+    end
+    if relative then
+      if type(item.pos) == "table" then
+        relative = relative .. ":" .. tostring(item.pos[1] or 0)
+          .. ":" .. tostring(item.pos[2] or 0)
+      end
+      return relative
+    end
+  end
   return self:_shortest_unique_identity(item)
 end
 
@@ -905,8 +928,14 @@ function UI:_update_preview_chrome(item)
     "SignColumn:PickerPreviewBg",
   }, ",")
   local identity = self:_preview_identity(item):gsub("%%", "%%%%")
-  vim.wo[self.preview_win].winbar = "%#PickerPreviewHeader#  Preview  %*%#Comment#·  "
-    .. identity .. "  %*"
+  local externalized = self.status_right_win
+    and api.nvim_win_is_valid(self.status_right_win)
+  if externalized then
+    vim.wo[self.preview_win].winbar = ""
+  else
+    vim.wo[self.preview_win].winbar = "%#PickerPreviewHeader#  " .. identity .. "  %*"
+  end
+  if self._status_current then self:set_status(self._status_current) end
 end
 
 function UI:_reflow_presentation()
@@ -914,7 +943,9 @@ function UI:_reflow_presentation()
       and self.list_win and api.nvim_win_is_valid(self.list_win)) then return false end
   local input_pos = api.nvim_win_get_position(self.input_win)
   local list_pos = api.nvim_win_get_position(self.list_win)
-  local origin_col = math.max(0, math.floor((vim.o.columns - self.total_width) / 2))
+  local origin_col = self.origin and self.origin.col
+    or math.floor((vim.o.columns - self.total_width) / 2)
+  origin_col = math.max(0, math.min(origin_col, vim.o.columns - self.total_width))
   local left_w, right_w = self:_presentation_widths()
   api.nvim_win_set_config(self.input_win, {
     relative = "editor", row = input_pos[1], col = origin_col, width = left_w,
@@ -2316,9 +2347,11 @@ function UI:open()
         and math.max(1, tonumber(self._hints_initial.icon_rows) or 3) or 1
   end
   local envelope_h = H + top_chrome_rows
-  local origin_r = math.max(0,
-    math.floor((usable_lines - envelope_h) / 2) + top_chrome_rows)
-  local origin_c = math.max(0, math.floor((vim.o.columns - W) / 2))
+  local centered_r = math.floor((usable_lines - envelope_h) / 2) + top_chrome_rows
+  local origin_r = self.origin and self.origin.row or centered_r
+  origin_r = math.max(0, math.min(origin_r, usable_lines - H))
+  local origin_c = self.origin and self.origin.col or math.floor((vim.o.columns - W) / 2)
+  origin_c = math.max(0, math.min(origin_c, vim.o.columns - W))
   local left_w  = self.left_w
   local right_w = self.right_w
 
@@ -2861,13 +2894,15 @@ end
 -- semantic hue, while labels and current/dim emphasis remain fg-only.
 -- align ∈ "left" (default) | "right". Overflow drops the oldest left segment.
 local function render_pills(
-    buf, ns, win, pills, hl_group, align, emphasis, cell_aspect, content_pad)
-  if not (buf and api.nvim_buf_is_valid(buf)) then return end
+    buf, ns, win, pills, hl_group, align, emphasis, cell_aspect, content_pad,
+    width_override, priority)
+  if not (buf and api.nvim_buf_is_valid(buf)) then return 0 end
   pcall(api.nvim_buf_clear_namespace, buf, ns, 0, -1)
-  if not pills or #pills == 0 then return end
+  if not pills or #pills == 0 then return 0 end
 
   local cfg = win and api.nvim_win_get_config(win) or {}
-  local width = cfg.width or 0
+  local width = math.max(0, math.min(cfg.width or 0, width_override or math.huge))
+  if width == 0 then return 0 end
   local rows = cfg.height or 1
   local PAD = rows > 1
       and math.max(2, math.floor(((rows - 1) / 2) * (cell_aspect or 2) + 0.5)) or 2
@@ -2898,7 +2933,7 @@ local function render_pills(
       }
     end
   end
-  if #items == 0 then return end
+  if #items == 0 then return 0 end
   local function right_pad(index)
     if align ~= "right" and index == #items and content_pad and content_pad > PAD then
       return math.max(0, PAD - (content_pad - PAD))
@@ -2934,7 +2969,7 @@ local function render_pills(
     local budget = width - left_pad(1)
       - strw(it.icon) - (it.icon ~= "" and 1 or 0) - right_pad(1) - 1
     if budget < 2 then
-      return  -- nothing sensible fits
+      return 0  -- nothing sensible fits
     end
     it.text = "…" .. it.text:sub(-budget + 1)
     content_w = pill_w(it, 1)
@@ -2970,8 +3005,9 @@ local function render_pills(
     virt_text     = chunks,
     virt_text_pos = "overlay",
     hl_mode       = "combine",
+    priority      = priority or 100,
   })
-
+  return content_w
 end
 
 local function as_list(side)
@@ -3000,8 +3036,34 @@ function UI:set_status(segments)
   render_pills(self.status_left_buf,  self.status_left_ns,  self.status_left_win,
     as_list(segments.left), "PickerStatusLeft", "left", true, aspect,
     self.input_lead + query_frame_inset)
-  render_pills(self.status_right_buf, self.status_right_ns, self.status_right_win,
-    as_list(segments.right), "PickerStatusRight", "right", false, aspect)
+  local scope_width = render_pills(
+    self.status_right_buf, self.status_right_ns, self.status_right_win,
+    as_list(segments.right), "PickerStatusRight", "right", false, aspect,
+    nil, nil, 100)
+
+  self.status_preview_ns = self.status_preview_ns
+    or api.nvim_create_namespace("picker_ui_status_preview")
+  local preview_context = {}
+  if self.status_right_win and api.nvim_win_is_valid(self.status_right_win)
+      and self.preview_win and api.nvim_win_is_valid(self.preview_win)
+      and self.presentation.preview_visible then
+    preview_context = {
+      {
+        value = self:_preview_identity(self:get_selected()),
+        kind = "nav",
+        emphasis = self.presentation.focus == "preview" and "focus" or nil,
+      },
+    }
+  end
+  local right_cfg = self.status_right_win
+      and api.nvim_win_is_valid(self.status_right_win)
+      and api.nvim_win_get_config(self.status_right_win) or {}
+  local context_width = math.max(0,
+    (right_cfg.width or 0) - scope_width - (scope_width > 0 and 1 or 0))
+  render_pills(
+    self.status_right_buf, self.status_preview_ns, self.status_right_win,
+    preview_context, "PickerPreviewHeader", "left", false, aspect,
+    self.input_lead + query_frame_inset, context_width, 110)
 end
 
 function UI:_reflow_chrome()
@@ -3147,18 +3209,16 @@ function UI:close()
   self:_close_hint_bar()
 
   -- Close wins.
-  for _, w in ipairs({
-    self.preview_win, self.list_win, self.input_win,
-  }) do
+  for _, key in ipairs({ "preview_win", "list_win", "input_win" }) do
+    local w = self[key]
     if w and api.nvim_win_is_valid(w) then
       pcall(api.nvim_win_close, w, true)
     end
   end
 
   -- Delete bufs.
-  for _, b in ipairs({
-    self.preview_buf, self.list_buf, self.input_buf,
-  }) do
+  for _, key in ipairs({ "preview_buf", "list_buf", "input_buf" }) do
+    local b = self[key]
     if b and api.nvim_buf_is_valid(b) then
       pcall(api.nvim_buf_delete, b, { force = true })
     end

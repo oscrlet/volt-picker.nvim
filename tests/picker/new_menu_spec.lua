@@ -60,6 +60,10 @@ check("menu reports open", P._menu_is_open(mid) == true, "menu not open")
 local h = P._menu_handle(mid)
 check("menu exposes a matcher (fuzzy-capable)", h ~= nil and h.matcher ~= nil, "no matcher")
 check("menu has an input prompt UI", h ~= nil and h.ui ~= nil, "no ui")
+local menu_input_win = h and h.ui.input_win
+local menu_list_win = h and h.ui.list_win
+local menu_input_buf = h and h.ui.input_buf
+local menu_list_buf = h and h.ui.list_buf
 local matched = 0
 pcall(function() matched = #h.matcher:get_matched() end)
 check("matcher populated all items (volt session, not static list)", matched == #items,
@@ -73,6 +77,16 @@ check("on_choice fired with chosen item", chosen ~= nil and chosen.text == "Yank
 check("on_dismiss NOT fired on confirm (chosen guard)", dismissed == nil,
   "got " .. tostring(dismissed))
 check("menu closed after confirm", P._menu_is_open(mid) == false, "menu still open")
+check("confirm destroys every child-menu window",
+  menu_input_win and menu_list_win
+    and not vim.api.nvim_win_is_valid(menu_input_win)
+    and not vim.api.nvim_win_is_valid(menu_list_win),
+  vim.inspect({ input = menu_input_win, list = menu_list_win }))
+check("confirm wipes every child-menu buffer",
+  menu_input_buf and menu_list_buf
+    and not vim.api.nvim_buf_is_valid(menu_input_buf)
+    and not vim.api.nvim_buf_is_valid(menu_list_buf),
+  vim.inspect({ input = menu_input_buf, list = menu_list_buf }))
 check("parent still alive after confirm", P.is_alive() and P._session == parent, "parent lost")
 
 -- ─── dismiss (abort): on_dismiss("dismissed_overlay"), no choice ─────────
@@ -92,4 +106,64 @@ check("on_choice NOT fired on dismiss", chosen == nil, "choice fired on dismiss"
 check("parent survives dismiss", P.is_alive() and P._session == parent, "parent lost")
 
 if P._session and P._session.teardown then pcall(P._session.teardown) end
+
+-- Closing a menu must restore the focus owner that opened it. In particular,
+-- a Preview-owned parent must not be left with semantic focus=preview while
+-- the physical current window has silently moved back to the query input.
+local old_columns = vim.o.columns
+vim.o.columns = 140
+P = reload()
+local parent_origin_win = vim.api.nvim_get_current_win()
+local ph = P.open("custom", {
+  items = { { text = "parent-preview", preview = { text = "preview body" } } },
+  preview = "item",
+  presentation = {
+    preview_visible = true, allocation = "balanced", list_render = "full", focus = "preview",
+  },
+  _test_no_wait = true,
+})
+vim.wait(80)
+local preview_parent = P._session
+check("Preview owns focus before Action Menu",
+  preview_parent and vim.api.nvim_get_current_win() == preview_parent.ui.preview_win)
+local mid3 = P.new_menu(P.active_view_id(), {
+  items = { { text = "Stay" } },
+  on_choice = function() end,
+})
+P._menu_confirm(mid3)
+vim.wait(120)
+check("Action Menu restores previous Preview focus owner",
+  preview_parent
+    and preview_parent.ui.presentation.focus == "preview"
+    and vim.api.nvim_get_current_win() == preview_parent.ui.preview_win,
+  preview_parent and vim.inspect({
+    current = vim.api.nvim_get_current_win(),
+    input = preview_parent.ui.input_win,
+    preview = preview_parent.ui.preview_win,
+    semantic = preview_parent.ui.presentation.focus,
+  }) or "parent missing")
+
+-- Dismissal must restore the parent even when the caller has no dismiss
+-- callback; focus/mode cleanup is menu lifecycle, not callback side effect.
+local mid4 = P.new_menu(P.active_view_id(), {
+  items = { { text = "Dismiss without callback" } },
+})
+vim.api.nvim_set_current_win(parent_origin_win)
+P._menu_dismiss(mid4)
+vim.wait(120)
+check("callback-free dismiss restores Preview owner and normal mode",
+  preview_parent
+    and preview_parent.ui.presentation.focus == "preview"
+    and vim.api.nvim_get_current_win() == preview_parent.ui.preview_win
+    and vim.fn.mode():sub(1, 1) ~= "i",
+  preview_parent and vim.inspect({
+    current = vim.api.nvim_get_current_win(),
+    input = preview_parent.ui.input_win,
+    preview = preview_parent.ui.preview_win,
+    semantic = preview_parent.ui.presentation.focus,
+    mode = vim.fn.mode(),
+  }) or "parent missing")
+if ph and ph.teardown then pcall(ph.teardown) end
+vim.o.columns = old_columns
+
 io.write(("%d/%d PASS\n"):format(pass, pass + fail))

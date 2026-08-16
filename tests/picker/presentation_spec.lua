@@ -15,6 +15,26 @@ local function close_active()
   vim.wait(40)
 end
 
+-- Semantic Preview identity is rooted at the search scope. Relative explicit
+-- roots and single-directory scopes resolve against opts.cwd; when that cwd
+-- is itself relative (or absent), the process cwd is the final anchor.
+local process_cwd = vim.fs.normalize(vim.fn.getcwd())
+check("relative source_root anchors to absolute opts.cwd",
+  picker.source_root("files", {
+    source_root = "lua/actions", cwd = "/repo",
+  }) == "/repo/lua/actions")
+check("relative dirs scope anchors to absolute opts.cwd",
+  picker.source_root("files", {
+    dirs = { "lua/actions" }, cwd = "/repo",
+  }) == "/repo/lua/actions")
+check("relative source_root without cwd anchors to process cwd",
+  picker.source_root("files", { source_root = "lua/actions" })
+    == process_cwd .. "/lua/actions")
+check("relative dirs and cwd anchor through process cwd",
+  picker.source_root("files", {
+    dirs = { "lua/actions" }, cwd = "workspace",
+  }) == process_cwd .. "/workspace/lua/actions")
+
 -- Slice 1: all four presentation dimensions are independent and survive a
 -- public handle -> snapshot round-trip.
 h = picker.open("custom", {
@@ -90,12 +110,62 @@ check("hidden preview state is semantic", h.snapshot().presentation.preview_visi
 close_active()
 vim.o.columns = old_columns
 
+-- Action menus are transient children of the List region. A styled menu may
+-- reuse the Picker renderer, but it must not allocate its own Preview or cross
+-- into the live parent Preview surface.
+vim.o.columns = 180
+h = picker.open("custom", {
+  width = 150,
+  items = {
+    { text = "target", preview = { text = "parent preview" } },
+  },
+  preview = "item",
+  presentation = {
+    preview_visible = true, allocation = "balanced", list_render = "full", focus = "list",
+  },
+})
+assert(h)
+vim.wait(80)
+local function float_rect(win)
+  local cfg = api.nvim_win_get_config(win)
+  local pos = api.nvim_win_get_position(win)
+  return { row = pos[1], col = pos[2], width = cfg.width, height = cfg.height }
+end
+local function intersects(a, b)
+  return a.col < b.col + b.width and b.col < a.col + a.width
+    and a.row < b.row + b.height and b.row < a.row + a.height
+end
+local preview_rect = float_rect(h.ui.preview_win)
+local menu_id = picker.new_menu("parent", {
+  items = { { text = "first" }, { text = "second" } },
+  format = function(item) return item.text end,
+})
+vim.wait(80)
+local menu = picker._menu_handle(menu_id)
+check("action menu reuses only the parent List region",
+  menu and menu.ui.preview_enabled == false
+    and float_rect(menu.ui.input_win).col == float_rect(h.ui.input_win).col
+    and not intersects(float_rect(menu.ui.input_win), preview_rect)
+    and not intersects(float_rect(menu.ui.list_win), preview_rect),
+  menu and vim.inspect({
+    parent = { left = h.ui.left_w, preview = preview_rect },
+    menu = {
+      preview_enabled = menu.ui.preview_enabled,
+      input = float_rect(menu.ui.input_win),
+      list = float_rect(menu.ui.list_win),
+    },
+  }) or "menu missing")
+picker._menu_dismiss(menu_id)
+close_active()
+vim.o.columns = old_columns
+
 -- Review hardening: compact rows and Preview chrome retain the shortest
 -- unique path suffix, rather than collapsing same-basename entries into an
 -- ambiguous label.
 vim.o.columns = 140
 h = picker.open("custom", {
   width = 120,
+  source_root = "/repo",
   items = {
     { text = "first init", file = "/repo/src/alpha/init.lua",
       preview = { text = "alpha" } },
@@ -103,6 +173,10 @@ h = picker.open("custom", {
       preview = { text = "beta" } },
   },
   preview = "item",
+  status = {
+    left = { { label = "Router" } },
+    right = { { icon = "󰉋", value = "/repo" } },
+  },
   presentation = {
     preview_visible = true, allocation = "preview", list_render = "compact", focus = "list",
   },
@@ -120,8 +194,27 @@ local compact_rows = table.concat(compact_chunks, " ")
 check("compact rows keep shortest unique suffixes",
   compact_rows:find("alpha/init.lua", 1, true)
     and compact_rows:find("beta/init.lua", 1, true), compact_rows)
-check("preview chrome keeps unique target identity",
-  vim.wo[h.ui.preview_win].winbar:find("alpha/init.lua", 1, true) ~= nil,
+local preview_status_text = {}
+for _, mark in ipairs(api.nvim_buf_get_extmarks(
+    h.ui.status_right_buf, -1, 0, -1, { details = true })) do
+  for _, chunk in ipairs((mark[4] or {}).virt_text or {}) do
+    preview_status_text[#preview_status_text + 1] = chunk[1]
+  end
+end
+preview_status_text = table.concat(preview_status_text, "")
+check("Preview path is source-root relative in the right top chrome",
+  preview_status_text:find("Preview", 1, true) == nil
+    and preview_status_text:find("src/alpha/init.lua", 1, true)
+    and preview_status_text:find("/repo", 1, true), preview_status_text)
+check("externalized Preview chrome removes the internal header row",
+  vim.wo[h.ui.preview_win].winbar == "", vim.wo[h.ui.preview_win].winbar)
+check("wide Preview focus succeeds before responsive fallback", h.focus_preview())
+vim.o.columns = 80
+api.nvim_exec_autocmds("VimResized", {})
+vim.wait(40)
+check("single-region fallback restores Preview identity inside the body",
+  h.ui.status_right_win == nil
+    and vim.wo[h.ui.preview_win].winbar:find("alpha/init.lua", 1, true) ~= nil,
   vim.wo[h.ui.preview_win].winbar)
 close_active()
 vim.o.columns = old_columns
@@ -450,5 +543,41 @@ end
 check("visible dynamic Hint rail redraws", hint_text:find(" N ", 1, true) ~= nil, hint_text)
 close_active()
 vim.o.columns = old_columns
+
+-- Owner responses are one semantic commit. An invalid presentation must not
+-- partially commit its companion Hint model.
+local invalid_owner_calls = 0
+h = picker.open("custom", {
+  items = { { text = "atomic", preview = { text = "atomic preview" } } },
+  preview = "item",
+  hints = {
+    placement = "left", toggle_key = "<C-b>",
+    items = { { key = "<C-p>", label = "Original" } },
+  },
+  presentation = {
+    preview_visible = true, allocation = "balanced", list_render = "full", focus = "list",
+  },
+  on_presentation_action = function()
+    invalid_owner_calls = invalid_owner_calls + 1
+    return {
+      presentation = { allocation = "invalid-allocation" },
+      hints = {
+        placement = "left", toggle_key = "<C-b>",
+        items = { { key = "<C-e>", label = "Must not commit" } },
+      },
+    }
+  end,
+})
+assert(h)
+vim.wait(80)
+local before_invalid = h.snapshot().presentation
+local before_hint_key = h.ui._hints_initial.items[1].key
+check("invalid owner projection rejects the whole response", h.cycle_preview_allocation() == false)
+check("invalid owner projection leaves presentation unchanged",
+  vim.deep_equal(h.snapshot().presentation, before_invalid))
+check("invalid owner projection leaves Hint model unchanged",
+  invalid_owner_calls == 1 and h.ui._hints_initial.items[1].key == before_hint_key,
+  h.ui._hints_initial.items[1].key)
+close_active()
 
 io.write(("%d/%d PASS\n"):format(pass, pass + fail))

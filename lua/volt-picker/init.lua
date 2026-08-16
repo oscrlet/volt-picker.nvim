@@ -9,7 +9,7 @@
 -- Public surface:
 --   require("volt-picker").open(source, opts)
 --     source ∈ "files" | "grep" | "buffers" | "recent" | "git_files"
---     opts: cwd, pattern (grep), title, width, height, live (grep), preview,
+--     opts: cwd, source_root, pattern (grep), title, width, height, live (grep), preview,
 --           preview_pct, timeout,
 --           presentation = { preview_available, preview_visible,
 --                            allocation, list_render, focus },
@@ -25,6 +25,40 @@ local UI = require("volt-picker.ui")
 local Snacks = require("volt-picker.adapters.snacks")
 
 local M = {}
+
+local function absolute_path(path, base)
+  path = vim.fs.normalize(vim.fn.expand(tostring(path)))
+  local absolute = path:sub(1, 1) == "/"
+    or path:match("^%a:[/\\]") ~= nil
+    or path:match("^[/\\][/\\]") ~= nil
+  if absolute then return path end
+  base = vim.fs.normalize(vim.fn.expand(tostring(base or vim.fn.getcwd())))
+  local base_absolute = base:sub(1, 1) == "/"
+    or base:match("^%a:[/\\]") ~= nil
+    or base:match("^[/\\][/\\]") ~= nil
+  if not base_absolute then
+    base = vim.fs.normalize(vim.fn.getcwd() .. "/" .. base)
+  end
+  return vim.fs.normalize(base .. "/" .. path)
+end
+
+--- Resolve the semantic root that both the scope chip and Preview identity use.
+function M.source_root(source, opts)
+  opts = opts or {}
+  local root, anchor = opts.source_root, opts.cwd
+  if root == nil and type(opts.dirs) == "table" and #opts.dirs == 1 then
+    root, anchor = opts.dirs[1], opts.cwd
+  end
+  if root == nil then
+    root, anchor = opts.cwd or vim.fn.getcwd(), vim.fn.getcwd()
+  end
+  root = absolute_path(root, anchor)
+  if source == "git_files" then
+    local marker = vim.fs.find(".git", { upward = true, path = root })[1]
+    if marker then root = vim.fs.dirname(marker) end
+  end
+  return root
+end
 
 -- iter BL: module-level singleton holding the live picker session so a
 -- follow-up M.open() can update in place instead of close+open. Cleared
@@ -132,6 +166,25 @@ local function resolve_preview(opts)
   else
     return nil, nil
   end
+end
+
+-- A styled child menu replaces only the parent's List region. Reusing the
+-- normal Picker renderer is fine, but centering another default-width Picker
+-- would allocate a second Preview and cover the live parent Preview.
+local function child_menu_layout(parent_ui)
+  local layout = { preview = false }
+  if not (parent_ui and parent_ui.input_win
+      and api.nvim_win_is_valid(parent_ui.input_win)) then
+    return layout
+  end
+  local pos = api.nvim_win_get_position(parent_ui.input_win)
+  layout.width = math.max(3, (parent_ui.left_w or parent_ui.width or 1) + 2)
+  layout.height = parent_ui.height
+  layout.origin = {
+    row = math.max(0, pos[1] - 1),
+    col = math.max(0, pos[2]),
+  }
+  return layout
 end
 M._resolve_preview = resolve_preview  -- test/observability hook
 
@@ -387,6 +440,7 @@ end
 --- router. Returns the handle (or nil for fallback / error paths).
 local function build_session(source, opts)
   opts = opts or {}
+  opts.source_root = M.source_root(source, opts)
 
   -- iter BK: fallback — window/state-bound snacks sources that cannot work
   -- through volt's headless finder model.  Delegate to the real interactive
@@ -445,10 +499,12 @@ local function build_session(source, opts)
     title       = opts.title or TITLES[source] or " Picker ",
     preview     = preview_enabled,
     preview_pct = opts.preview_pct,
+    origin      = opts.origin,
     format      = opts.format,         -- iter AK: custom row renderer
     snacks_format = opts.snacks_format, -- iter BG: drive snacks formatter for this source
     preview_src = build_preview_src,   -- iter AK / C6: "item" | "fn" | nil
     preview_fn  = build_preview_fn,    -- iter BG / C6: dir_peek/node_peek fn | nil
+    source_root = opts.source_root,
     presentation = opts.presentation
       or (type(opts.snapshot) == "table" and opts.snapshot.presentation or nil),
     presentation_keys = opts.presentation_keys,
@@ -826,6 +882,25 @@ local function build_session(source, opts)
     local function open_action_menu()
       if state.torn_down then return end
       parent_input_win = ui.input_win
+      local parent_focus = ui.presentation and ui.presentation.focus or "list"
+      local menu_chosen = false
+      local function restore_parent_focus()
+        local target
+        if parent_focus == "preview"
+            and ui.presentation and ui.presentation.focus == "preview"
+            and ui.preview_win and api.nvim_win_is_valid(ui.preview_win) then
+          target = ui.preview_win
+        elseif parent_input_win and api.nvim_win_is_valid(parent_input_win) then
+          target = parent_input_win
+        end
+        if not target then return end
+        pcall(api.nvim_set_current_win, target)
+        if target == parent_input_win then
+          pcall(vim.cmd, "startinsert")
+        else
+          pcall(vim.cmd, "stopinsert")
+        end
+      end
       local parent_item = ui:get_selected()
       local cur_actions = opts_ref.current.actions
       if type(cur_actions) ~= "table" then return end
@@ -842,6 +917,7 @@ local function build_session(source, opts)
         end
       end
       if #action_items == 0 then return end
+      local menu_layout = child_menu_layout(ui)
       -- iter BL: nested sub-picker (action menu) opens ON TOP of the parent;
       -- it must NOT route through M.open's singleton check (which would
       -- replace the parent in place) and must NOT clobber the parent's
@@ -858,22 +934,25 @@ local function build_session(source, opts)
           }
         end,
         on_confirm = function(action_item, close_fn)
+          menu_chosen = true
           -- iter BL: explicitly close the nested action-menu picker after
           -- the action runs. (on_confirm no longer auto-tears down; cbs
           -- decide. For this nested menu, we always want it gone.)
           if close_fn then close_fn() end
           if not (action_item and action_item._action) then return end
           run_action(action_item._action, parent_item)
-          -- Refocus parent input when the parent is still alive.
-          if parent_input_win and api.nvim_win_is_valid(parent_input_win) then
-            vim.schedule(function()
-              pcall(api.nvim_set_current_win, parent_input_win)
-              pcall(vim.cmd, "startinsert")
-            end)
-          end
+          -- Restore the owner that launched the menu when the parent remains.
+          vim.schedule(restore_parent_focus)
+        end,
+        on_close = function()
+          if not menu_chosen then restore_parent_focus() end
         end,
         -- The action menu picker itself has no actions / no menu key.
         action_menu_key = "",
+        preview = false,
+        width = menu_layout.width,
+        height = menu_layout.height,
+        origin = menu_layout.origin,
       })
     end
     pcall(vim.keymap.set, { "i", "n" }, action_menu_key, open_action_menu,
@@ -1400,15 +1479,40 @@ function M.new_menu(parent_id, spec)
   spec = spec or {}
   local parent = M._session
   local parent_iw = parent and parent.ui and parent.ui.input_win
+  local parent_focus = parent and parent.ui and parent.ui.presentation
+      and parent.ui.presentation.focus or "list"
+  local function restore_parent_focus()
+    if not (parent and parent.ui) then return end
+    local target
+    if parent_focus == "preview"
+        and parent.ui.presentation and parent.ui.presentation.focus == "preview"
+        and parent.ui.preview_win and api.nvim_win_is_valid(parent.ui.preview_win) then
+      target = parent.ui.preview_win
+    elseif parent_iw and api.nvim_win_is_valid(parent_iw) then
+      target = parent_iw
+    end
+    if not target then return end
+    pcall(api.nvim_set_current_win, target)
+    if target == parent_iw then
+      pcall(vim.cmd, "startinsert")
+    else
+      pcall(vim.cmd, "stopinsert")
+    end
+  end
   M._view_seq = (M._view_seq or 0) + 1
   local menu_id = "menu:" .. M._view_seq
   local chosen = false
+  local layout = child_menu_layout(parent and parent.ui)
   local handle = build_session("custom", {
     _internal_nested = true,            -- no_publish: parent M._session untouched
     title   = spec.title or " Actions ",
     items   = spec.items or {},
     format  = spec.format,
     prompt  = "",
+    preview = false,
+    width   = layout.width,
+    height  = layout.height,
+    origin  = layout.origin,
     -- router's custom keys pass through, plus <Esc> dismisses the menu (a full
     -- picker would otherwise treat <Esc> as just "exit insert" and stay open;
     -- the retired overlay closed on <Esc>, so preserve that menu ergonomic).
@@ -1420,18 +1524,18 @@ function M.new_menu(parent_id, spec)
     on_confirm = function(item, close_fn)
       chosen = true
       if close_fn then pcall(close_fn) end   -- tear down menu → reveal parent first
-      if parent_iw and api.nvim_win_is_valid(parent_iw) then
-        pcall(api.nvim_set_current_win, parent_iw)
-        pcall(vim.cmd, "startinsert")
-      end
+      restore_parent_focus()
       if spec.on_choice then pcall(spec.on_choice, item) end
     end,
     -- Fires on every teardown (confirm OR abort). Only a genuine abort
     -- (no confirm ran) routes the dismissed_overlay close the router expects.
     on_close = function()
       _menus[menu_id] = nil
-      if not chosen and spec.on_dismiss then
-        pcall(spec.on_dismiss, "dismissed_overlay")
+      if not chosen then
+        restore_parent_focus()
+        if spec.on_dismiss then
+          pcall(spec.on_dismiss, "dismissed_overlay")
+        end
       end
     end,
   })
@@ -1483,6 +1587,7 @@ end
 ---   - FALLBACK_SOURCES (explorer): always rebuild (snacks owns the win).
 function M.update_session(source, opts)
   opts = opts or {}
+  opts.source_root = M.source_root(source, opts)
   local s = M._session
   if not s then return build_session(source, opts) end
 
@@ -1672,6 +1777,7 @@ function M.update_session(source, opts)
   end
   s.ui.preview_fn  = new_preview_fn
   s.ui.preview_src = new_preview_src
+  s.ui.source_root = opts.source_root
 
   -- 3. Title / format / status swap.
   if opts.title  then s.ui:set_title(opts.title) end
