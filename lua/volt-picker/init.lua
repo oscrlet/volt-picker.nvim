@@ -511,6 +511,7 @@ local function build_session(source, opts)
     on_presentation_change = opts.on_presentation_change,
     on_presentation_action = opts.on_presentation_action,
     on_presentation_context = opts.on_presentation_context,
+    on_dismiss = opts.on_dismiss,
     -- iter AP: status = { left, right }. A function is resolved at open.
     status          = type(opts.status) == "function" and opts.status() or opts.status,
     status_position = opts.status_position,
@@ -1738,6 +1739,7 @@ function M.update_session(source, opts)
   s.ui._on_presentation_change = opts.on_presentation_change
   s.ui._on_presentation_action = opts.on_presentation_action
   s.ui._on_presentation_context = opts.on_presentation_context
+  s.ui._on_dismiss = opts.on_dismiss
   if requested_presentation and s.ui.set_presentation then
     -- Reflow may mount a Preview window, but content ownership is swapped in
     -- step 2b below. Suppress the old node's expensive renderer; step 10

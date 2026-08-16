@@ -114,12 +114,14 @@ local old_columns = vim.o.columns
 vim.o.columns = 140
 P = reload()
 local parent_origin_win = vim.api.nvim_get_current_win()
+local parent_dismiss_calls = 0
 local ph = P.open("custom", {
   items = { { text = "parent-preview", preview = { text = "preview body" } } },
   preview = "item",
   presentation = {
     preview_visible = true, allocation = "balanced", list_render = "full", focus = "preview",
   },
+  on_dismiss = function() parent_dismiss_calls = parent_dismiss_calls + 1 end,
   _test_no_wait = true,
 })
 vim.wait(80)
@@ -163,6 +165,28 @@ check("callback-free dismiss restores Preview owner and normal mode",
     semantic = preview_parent.ui.presentation.focus,
     mode = vim.fn.mode(),
   }) or "parent missing")
+
+-- A nested Action Menu owns Esc before the parent unified Dismiss callback.
+-- Exercise the actual child-buffer mapping, not the private teardown hook.
+local local_dismiss_reason
+local mid5 = P.new_menu(P.active_view_id(), {
+  items = { { text = "Local layer" } },
+  on_dismiss = function(reason) local_dismiss_reason = reason end,
+})
+local menu5 = P._menu_handle(mid5)
+local menu_esc = vim.fn.maparg("<Esc>", "i", false, true)
+assert(type(menu_esc) == "table" and type(menu_esc.callback) == "function")
+menu_esc.callback()
+vim.wait(120)
+check("nested Action Menu consumes Esc before parent Dismiss",
+  local_dismiss_reason == "dismissed_overlay"
+    and parent_dismiss_calls == 0
+    and not P._menu_is_open(mid5)
+    and P._session == preview_parent,
+  vim.inspect({ local_reason = local_dismiss_reason, parent_calls = parent_dismiss_calls }))
+check("nested Action Menu Esc restores Preview focus owner",
+  vim.api.nvim_get_current_win() == preview_parent.ui.preview_win
+    and preview_parent.ui.presentation.focus == "preview")
 if ph and ph.teardown then pcall(ph.teardown) end
 vim.o.columns = old_columns
 

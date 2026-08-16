@@ -580,4 +580,152 @@ check("invalid owner projection leaves Hint model unchanged",
   h.ui._hints_initial.items[1].key)
 close_active()
 
+-- Unified Dismiss is Router-owned. Preview Esc reports live context through
+-- the callback and applies only the explicit presentation effect it returns.
+vim.o.columns = 140
+local dismiss_contexts = {}
+h = picker.open("custom", {
+  items = { { text = "dismiss", preview = { text = "dismiss preview" } } },
+  preview = "item",
+  presentation = {
+    preview_visible = true, allocation = "balanced", list_render = "full", focus = "preview",
+  },
+  on_dismiss = function(context)
+    dismiss_contexts[#dismiss_contexts + 1] = context
+    return {
+      kind = "presentation",
+      presentation = {
+        preview_available = true, preview_visible = true,
+        allocation = "balanced", list_render = "full", focus = "list",
+      },
+    }
+  end,
+})
+assert(h)
+vim.wait(80)
+local preview_esc = vim.fn.maparg("<Esc>", "n", false, true)
+assert(type(preview_esc) == "table" and type(preview_esc.callback) == "function")
+preview_esc.callback()
+vim.wait(40)
+check("Preview Esc reports unified Dismiss context", #dismiss_contexts == 1
+  and dismiss_contexts[1].presentation.focus == "preview")
+check("Preview Esc applies only Router's presentation effect",
+  h.snapshot().presentation.focus == "list"
+    and api.nvim_get_current_win() == h.ui.input_win)
+close_active()
+vim.o.columns = old_columns
+
+-- Query dismissal uses the same Router seam from the List/Input region. The
+-- effect clears only the query and preserves the selected item identity even
+-- when the expanded result set changes its row index.
+local clear_contexts = {}
+h = picker.open("custom", {
+  items = { { text = "alpha" }, { text = "beta" } },
+  preview = false,
+  presentation = {
+    preview_visible = false, allocation = "balanced", list_render = "full", focus = "list",
+  },
+  on_dismiss = function(context)
+    clear_contexts[#clear_contexts + 1] = context
+    return { kind = "clear_query", query = "" }
+  end,
+})
+assert(h)
+vim.wait(80)
+h.ui:set_pattern("beta")
+vim.wait(100)
+check("query setup selects the filtered identity", h.ui:get_selected().text == "beta")
+local input_esc = vim.fn.maparg("<Esc>", "i", false, true)
+assert(type(input_esc) == "table" and type(input_esc.callback) == "function")
+input_esc.callback()
+vim.wait(100)
+check("Input Esc reports live query and selected identity", #clear_contexts == 1
+  and clear_contexts[1].query == "beta"
+  and clear_contexts[1].item.text == "beta")
+check("clear-query effect preserves the selected identity",
+  h.ui:get_pattern() == "" and h.ui:get_selected().text == "beta",
+  h.ui:get_pattern() .. ":" .. tostring(h.ui:get_selected() and h.ui:get_selected().text)
+    .. ":pending=" .. tostring(h.ui._dismiss_selection_key)
+    .. ":rows=" .. vim.inspect(vim.tbl_map(function(entry)
+      return entry.item and entry.item.text
+    end, h.ui.matched)))
+check("clear-query effect keeps the picker open",
+  h.ui.input_win and api.nvim_win_is_valid(h.ui.input_win))
+close_active()
+
+-- Stable ids, not display text, own selection restoration. Duplicate labels
+-- are common in diagnostics/tests and must not collapse to the first row.
+local duplicate_contexts = {}
+h = picker.open("custom", {
+  items = {
+    { id = "first", text = "duplicate" },
+    { id = "second", text = "duplicate" },
+    { id = "other", text = "other" },
+  },
+  preview = false,
+  on_dismiss = function(context)
+    duplicate_contexts[#duplicate_contexts + 1] = context
+    return { kind = "clear_query", query = "" }
+  end,
+})
+assert(h)
+vim.wait(80)
+h.ui:set_pattern("duplicate")
+vim.wait(100)
+h.ui:set_selected(2)
+check("duplicate-label setup selects stable second id",
+  h.ui:get_selected().id == "second")
+local duplicate_esc = vim.fn.maparg("<Esc>", "i", false, true)
+duplicate_esc.callback()
+vim.wait(100)
+check("clear-query preserves duplicate-label selection by stable id",
+  h.ui:get_selected().id == "second",
+  vim.inspect(h.ui:get_selected()))
+close_active()
+
+-- Root close is executed by Router inside the callback. Volt must tolerate
+-- receiving the explicit close effect after its own windows were destroyed.
+h = picker.open("custom", {
+  items = { { text = "root" } },
+  preview = false,
+  on_dismiss = function()
+    h.teardown()
+    return { kind = "close" }
+  end,
+})
+assert(h)
+vim.wait(60)
+local root_input_win, root_list_win = h.ui.input_win, h.ui.list_win
+local root_input_buf, root_list_buf = h.ui.input_buf, h.ui.list_buf
+local root_esc = vim.fn.maparg("<Esc>", "i", false, true)
+local root_ok = pcall(root_esc.callback)
+vim.wait(60)
+check("root Dismiss tolerates Router teardown during callback", root_ok)
+check("root Dismiss cleans every picker window and buffer",
+  not api.nvim_win_is_valid(root_input_win)
+    and not api.nvim_win_is_valid(root_list_win)
+    and not api.nvim_buf_is_valid(root_input_buf)
+    and not api.nvim_buf_is_valid(root_list_buf))
+
+-- In-place navigation replaces the semantic owner's callback together with
+-- the source. Esc after a node swap must never call the stale child owner.
+local stale_calls, live_calls = 0, 0
+h = picker.open("custom", {
+  items = { { text = "before" } },
+  preview = false,
+  on_dismiss = function() stale_calls = stale_calls + 1; return { kind = "clear_query" } end,
+})
+assert(h)
+picker.update_session("custom", {
+  items = { { text = "after" } },
+  preview = false,
+  on_dismiss = function() live_calls = live_calls + 1; return { kind = "clear_query" } end,
+})
+vim.wait(60)
+local swapped_esc = vim.fn.maparg("<Esc>", "i", false, true)
+swapped_esc.callback()
+check("in-place navigation swaps the Dismiss owner callback",
+  stale_calls == 0 and live_calls == 1)
+close_active()
+
 io.write(("%d/%d PASS\n"):format(pass, pass + fail))

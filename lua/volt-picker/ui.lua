@@ -661,6 +661,7 @@ function M.new(opts)
     _on_presentation_change = opts.on_presentation_change,
     _on_presentation_action = opts.on_presentation_action,
     _on_presentation_context = opts.on_presentation_context,
+    _on_dismiss = opts.on_dismiss,
     visible_count  = visible_count,
     xpad           = 1,                -- volt's left padding (extmark offset)
     inner_pad      = 2,
@@ -781,7 +782,13 @@ function UI:_install_preview_buffer_keymaps()
     math.max(1, api.nvim_win_get_height(self.preview_win) - 2)) end, opts)
   vim.keymap.set("n", "<PageUp>", function() self:scroll_preview(
     -math.max(1, api.nvim_win_get_height(self.preview_win) - 2)) end, opts)
-  vim.keymap.set("n", "<Esc>", function() self:focus_list() end,
+  vim.keymap.set("n", "<Esc>", function()
+    if self._on_dismiss then
+      self:_dispatch_dismiss()
+    else
+      self:focus_list()
+    end
+  end,
     vim.tbl_extend("force", opts, { desc = "Picker return to List" }))
   self:_install_presentation_keymaps_for(self.preview_buf)
 end
@@ -808,6 +815,55 @@ function UI:_presentation_context()
     focusable = self.presentation.preview_available == true,
     item = self:get_selected(),
   }
+end
+
+function UI:_dismiss_context()
+  local pattern = self:get_pattern()
+  return {
+    query = pattern,
+    snapshot = {
+      prompt = pattern,
+      pattern = pattern,
+      query = { pattern = pattern },
+      cursor_idx = self.cursor,
+      top = self.top,
+      state = {
+        cursor = self.cursor,
+        top = self.top,
+        selected = self.cursor,
+        marks = self:get_marked(),
+      },
+    },
+    presentation = self:get_presentation(),
+    mode = self.responsive_mode,
+    dual = self.responsive_mode == "dual",
+    focusable = self.presentation.preview_available == true,
+    item = self:get_selected(),
+  }
+end
+
+function UI:_apply_dismiss_effect(effect)
+  if type(effect) ~= "table" then return false end
+  if effect.kind == "presentation" and type(effect.presentation) == "table" then
+    return self:set_presentation(effect.presentation, { silent = true })
+  end
+  if effect.kind == "clear_query" then
+    -- Matcher updates are asynchronous. Keep a semantic item key, rather than
+    -- its current row, so expanding the result set can restore the identity.
+    self._dismiss_selection_key = self:_selection_key(self:get_selected())
+    self:set_pattern(effect.query or "")
+    return true
+  end
+  -- Back/close are semantic transitions already executed by Router while
+  -- producing the effect. Volt deliberately performs no local navigation.
+  return effect.kind == "back" or effect.kind == "close" or effect.kind == "close_layer"
+end
+
+function UI:_dispatch_dismiss()
+  if type(self._on_dismiss) ~= "function" then return false end
+  local ok, effect = pcall(self._on_dismiss, self:_dismiss_context())
+  if not ok then return false end
+  return self:_apply_dismiss_effect(effect)
 end
 
 function UI:_apply_presentation_response(response)
@@ -1593,9 +1649,22 @@ end
 
 -- ─── Public API ───────────────────────────────────────────────────────────────
 
+function UI:_selection_key(item)
+  if type(item) ~= "table" then return tostring(item) end
+  local key = item.id or item.idx or item.ring_id or item.target_node
+    or item.file or item.dir or item.path
+    or (item.buf and ("buf:" .. tostring(item.buf)))
+    or item.text or tostring(item)
+  if type(item.pos) == "table" then
+    key = key .. "\0" .. tostring(item.pos[1]) .. ":" .. tostring(item.pos[2])
+  end
+  return key
+end
+
 function UI:set_pattern(text)
   text = text or ""
   if text == self.pattern then return end
+  if text ~= "" then self._dismiss_selection_key = nil end
   self.pattern = text
   self:redraw_input()
   if self.input_win and api.nvim_win_is_valid(self.input_win) then
@@ -1616,6 +1685,14 @@ function UI:on_pattern_change(cb) self._on_pattern_change = cb end
 
 function UI:set_matched(matched_list)
   self.matched = matched_list or {}
+  if self._dismiss_selection_key ~= nil then
+    for idx, entry in ipairs(self.matched) do
+      if self:_selection_key(entry.item) == self._dismiss_selection_key then
+        self.cursor = idx
+        break
+      end
+    end
+  end
   if #self.matched == 0 then
     self.cursor = 1
     self.top = 1
@@ -1641,6 +1718,7 @@ end
 
 function UI:set_selected(idx)
   if #self.matched == 0 then return end
+  self._dismiss_selection_key = nil
   self.cursor = clamp(idx or 1, 1, #self.matched)
   self:_recompute_top()
   if self.list_buf and api.nvim_buf_is_valid(self.list_buf) then
@@ -1727,6 +1805,7 @@ end
 function UI:move(delta)
   local n = #self.matched
   if n == 0 then return end
+  self._dismiss_selection_key = nil
   -- iter AE+AF: cursor walks freely inside the viewport; top advances
   -- only when cursor leaves the visible window. Wrap ONLY at the
   -- absolute boundaries: ↑ at cursor==1 → wrap to n (top snaps so
@@ -1777,14 +1856,44 @@ function UI:on_change(cb) self._on_change = cb end
 
 -- ─── Preview ─────────────────────────────────────────────────────────────────
 
-local function _preview_key(item)
+local function preview_digest(text)
+  local ok, digest = pcall(vim.fn.sha256, text or "")
+  return ok and digest or tostring(#(text or "")) .. ":" .. tostring(text)
+end
+
+local function _preview_key(item, descriptor)
   if not item then return "" end
   local p = item.pos
   local pk = p and (tostring(p[1] or "") .. ":" .. tostring(p[2] or "")) or ""
   -- iter AK: custom items (no .file, no .pos) get a key from item.idx
   -- or the preview text hash so successive items don't dedup-into the
   -- previous one.
-  local id = item.file
+  local id
+  if descriptor then
+    local item_identity = item.file
+    if item_identity == nil or item_identity == "" then
+      item_identity = item.path or item.dir or item.id or item.idx
+        or item.target_node or item.ring_id or item.text or item
+    end
+    if descriptor.kind == "diff" or descriptor.kind == "text" then
+      id = "item:" .. tostring(item_identity) .. ":" .. descriptor.kind
+        .. ":" .. preview_digest(descriptor.text)
+        .. ":ft:" .. tostring(descriptor.ft or "")
+    elseif descriptor.kind == "command" then
+      id = "command:" .. table.concat(descriptor.argv or {}, "\31")
+    elseif descriptor.kind == "file" then
+      id = "file:" .. tostring(descriptor.file)
+        .. "#search:" .. tostring(descriptor.search or "")
+    elseif descriptor.kind == "buffer" then
+      local ok, tick = pcall(api.nvim_buf_get_changedtick, descriptor.buf)
+      id = "buffer:" .. tostring(descriptor.buf)
+        .. ":tick:" .. tostring(ok and tick or "invalid")
+    elseif descriptor.kind == "callback" then
+      id = "callback:" .. tostring(descriptor.fn) .. ":"
+        .. tostring(item.idx or item.target_node or item)
+    end
+  end
+  id = id or item.file
   if not id and item.commit then
     id = "commit:" .. tostring(item.commit)   -- iter BB: git_log items
   end
@@ -1816,6 +1925,10 @@ function UI:_render_preview(item)
     pcall(function() vim.bo[self.preview_buf].modified   = false end)
   end
 
+  local descriptor = require("volt-picker.preview_provider").resolve(item, {
+    preview_fn = self.preview_fn,
+  })
+
   -- iter AK/AZ: item-driven preview. When ui.preview_src == "item" OR
   -- the item itself carries a snacks-style preview table (e.g. git_log,
   -- diff, commit, lsp_symbols pre-rendered preview), use item.preview =
@@ -1830,23 +1943,28 @@ function UI:_render_preview(item)
     if type(p.text) ~= "string" then return nil end
     return p
   end
-  local item_preview = (self.preview_src == "item" and item and item.preview)
-                       or as_item_preview(item)
+  local item_preview = descriptor and descriptor.kind == "text" and {
+    text = descriptor.text,
+    ft = descriptor.ft,
+  } or ((self.preview_src == "item" and item and item.preview)
+                       or as_item_preview(item))
   -- iter BB: git commit items (git_log / git_log_file / bcommits) carry
   -- item.commit + item.cwd but no readable .file. Render `git show
   -- <commit>` lazily (diff ft) instead of trying to readfile the commit
   -- subject line.
-  local is_commit = item and item.commit and item.commit ~= "" and not item_preview
+  local is_commit = descriptor and descriptor.kind == "command"
+  local is_diff = descriptor and descriptor.kind == "diff"
   -- iter BG: buffer-backed items (lines source, and any item carrying a
   -- live bufnr but no on-disk file) preview by reading the buffer directly.
-  local src_buf = item and item.buf
+  local src_buf = descriptor and descriptor.kind == "buffer" and descriptor.buf
+    or (item and item.buf)
   local has_buf = type(src_buf) == "number" and api.nvim_buf_is_valid(src_buf)
                   and api.nvim_buf_is_loaded(src_buf)
   -- iter BG: router preview fn (dir_peek / node_peek) — directory items
   -- (item.dir/path) + router-layer menu items (item.target_node).
-  local has_fn = self.preview_fn ~= nil and item ~= nil
+  local has_fn = descriptor and descriptor.kind == "callback"
   if not item or (not item.file and not item_preview and not is_commit
-                  and not has_buf and not has_fn) then
+                  and not is_diff and not has_buf and not has_fn) then
     with_writable(function()
       api.nvim_buf_set_lines(self.preview_buf, 0, -1, false, {})
     end)
@@ -1854,7 +1972,7 @@ function UI:_render_preview(item)
     return
   end
 
-  local key = _preview_key(item)
+  local key = _preview_key(item, descriptor)
   if key == self._preview_last_key then return end
   self._preview_last_key = key
 
@@ -1896,7 +2014,7 @@ function UI:_render_preview(item)
     }
     -- buf: lets a router preview fn (dir_peek) paint devicon virt_text
     -- extmarks directly, matching snacks's directory previewer.
-    pcall(self.preview_fn, { item = item, preview = pv, buf = self.preview_buf })
+    pcall(descriptor.fn, { item = item, preview = pv, buf = self.preview_buf })
     return
   end
 
@@ -1905,20 +2023,15 @@ function UI:_render_preview(item)
     local txt = item_preview.text or ""
     lines = vim.split(txt, "\n", { plain = true })
     ft    = item_preview.ft
+  elseif is_diff then
+    lines = vim.split(descriptor.text, "\n", { plain = true })
+    ft = descriptor.ft
   elseif is_commit then
     -- iter BC: mirror snacks's git_show previewer — `git --no-pager show
     -- <commit> [-- pathspec]`, no extra --stat (git show's default is
     -- the full patch). pathspec scopes to item.files / item.file for
     -- bcommits / git_log_file. ft=git matches snacks's "syntax" style.
-    local cwd = item.cwd or vim.fn.getcwd()
-    local cmd = { "git", "-C", cwd, "--no-pager", "show", item.commit }
-    local pathspec = item.files or item.file
-    if type(pathspec) == "string" then pathspec = { pathspec } end
-    if type(pathspec) == "table" and #pathspec > 0 then
-      cmd[#cmd + 1] = "--"
-      for _, p in ipairs(pathspec) do cmd[#cmd + 1] = p end
-    end
-    local out = vim.fn.systemlist(cmd)
+    local out = vim.fn.systemlist(descriptor.argv)
     if vim.v.shell_error ~= 0 or type(out) ~= "table" or #out == 0 then
       lines = { "[git show failed for " .. tostring(item.commit) .. "]" }
     else
@@ -1964,11 +2077,49 @@ function UI:_render_preview(item)
     if item.pos and type(item.pos[1]) == "number" then
       cap = math.max(cap, item.pos[1] + 200)
     end
-    local ok, file_lines = pcall(vim.fn.readfile, item.file, "", cap)
+    local file = descriptor and descriptor.file or item.file
+    ft = descriptor and descriptor.ft or ft
+    local ok, file_lines
+    if descriptor and descriptor.search then
+      ok, file_lines = pcall(vim.fn.readfile, file)
+    else
+      ok, file_lines = pcall(vim.fn.readfile, file, "", cap)
+    end
     if not ok or type(file_lines) ~= "table" then
       lines = { "[unreadable: " .. tostring(item.file) .. "]" }
     else
       lines = file_lines
+    end
+  end
+
+  -- Snacks help items carry a Vim search expression rather than `pos`.
+  -- Resolve it against the rendered file so the tag, not the file header,
+  -- lands in the visible target band.
+  local target_pos = descriptor and descriptor.pos or item.pos
+  if descriptor and descriptor.search and type(lines) == "table" then
+    local pattern = descriptor.search:gsub("^/", "")
+    for i, line in ipairs(lines) do
+      local ok, col = pcall(vim.fn.match, line, pattern)
+      if ok and type(col) == "number" and col >= 0 then
+        target_pos = { i, col }
+        break
+      end
+    end
+  end
+
+  -- Git diff items already carry the exact patch Snacks found. Paint that
+  -- payload through Snacks' own fancy diff renderer when available.
+  if is_diff and type(lines) == "table" and #lines > 0 then
+    local diff = require("volt-picker.adapters.snacks").diff()
+    if type(diff) == "table" and type(diff.render) == "function" then
+      self._diff_ns = self._diff_ns
+        or api.nvim_create_namespace("picker_ui_diff")
+      local rok = false
+      with_writable(function()
+        pcall(api.nvim_buf_clear_namespace, self.preview_buf, self._diff_ns, 0, -1)
+        rok = pcall(diff.render, self.preview_buf, self._diff_ns, lines, {})
+      end)
+      if rok then self._fancy_rendered = true end
     end
   end
 
@@ -2034,9 +2185,9 @@ function UI:_render_preview(item)
   end
   pcall(api.nvim_buf_clear_namespace, self.preview_buf, self._preview_hl_ns, 0, -1)
 
-  if item.pos and self.preview_win and api.nvim_win_is_valid(self.preview_win) then
-    local lnum = item.pos[1] or 1
-    local cnum = math.max(0, item.pos[2] or 0)
+  if target_pos and self.preview_win and api.nvim_win_is_valid(self.preview_win) then
+    local lnum = target_pos[1] or 1
+    local cnum = math.max(0, target_pos[2] or 0)
     pcall(api.nvim_win_set_cursor, self.preview_win, { lnum, cnum })
     pcall(api.nvim_win_call, self.preview_win, function() vim.cmd("normal! zz") end)
     -- Band on the target line (0-indexed row = lnum - 1).
@@ -2050,7 +2201,10 @@ end
 
 function UI:set_preview(item)
   if not self.preview_enabled then return end
-  if item and _preview_key(item) == self._preview_last_key then
+  local descriptor = require("volt-picker.preview_provider").resolve(item, {
+    preview_fn = self.preview_fn,
+  })
+  if item and _preview_key(item, descriptor) == self._preview_last_key then
     self._preview_pending_item = nil
     return
   end
@@ -2104,8 +2258,20 @@ function UI:_install_keymaps()
   -- Insert-mode <Esc> drops to NORMAL mode (for quick motion / deletion in
   -- the query) instead of closing. Normal-mode <Esc> / q close the picker.
   -- <C-c> force-closes from any mode.
-  map("i", "<Esc>", function() vim.cmd("stopinsert") end)
-  map("n", "<Esc>", function() self:close() end)
+  map("i", "<Esc>", function()
+    if self._on_dismiss then
+      self:_dispatch_dismiss()
+    else
+      vim.cmd("stopinsert")
+    end
+  end)
+  map("n", "<Esc>", function()
+    if self._on_dismiss then
+      self:_dispatch_dismiss()
+    else
+      self:close()
+    end
+  end)
   map("n", "q", function() self:close() end)
   map({ "i", "n" }, "<C-c>", function() self:close() end)
   local toggle_key = self._hints_initial and self._hints_initial.toggle_key
@@ -2646,6 +2812,21 @@ function UI:set_hint_state(state)
   local hints = self._hints_initial
   if not hints or hints.placement ~= "left" then return false end
   if state ~= "hidden" and state ~= "toggle" and state ~= "extend" then return false end
+  if state ~= "hidden" and self.input_win and api.nvim_win_is_valid(self.input_win) then
+    local layout = hint_rail_layout(hints, state == "extend")
+    local input_col = api.nvim_win_get_position(self.input_win)[2]
+    if input_col - layout.width - HINT_PICKER_GAP < 0 then
+      -- A narrow/fullscreen grid has no real side channel. Labels collapse
+      -- first; if even the compact Rail cannot fit, keep it fully hidden
+      -- rather than clamping it over Query/List.
+      if state == "extend" and self.hint_state == "toggle" then return false end
+      self.hint_state = "hidden"
+      self.hint_labels_visible = false
+      self:_close_hint_body()
+      self:_close_hint_header()
+      return false
+    end
+  end
   self.hint_state = state
   self.hint_labels_visible = state == "extend"
   if state == "hidden" then

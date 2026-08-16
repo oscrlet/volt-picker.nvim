@@ -24,6 +24,11 @@ nvim --headless -i NONE -u tests/minimal_init.lua -c "set noswapfile" \
 nvim --headless -i NONE -u tests/minimal_init.lua -c "set noswapfile" \
   -c "lua dofile('$PWD/tests/picker/hint_bar_spec.lua'); vim.g.volt_spec_ok = true" \
   -c "if !get(g:, 'volt_spec_ok', v:false) | cquit | endif" -c "qa!" || exit 1
+for spec in preview_provider_spec preview_provider_ui_spec responsive_preview_matrix_spec; do
+  nvim --headless -i NONE -u tests/minimal_init.lua -c "set noswapfile" \
+    -c "lua dofile('$PWD/tests/picker/${spec}.lua'); vim.g.volt_spec_ok = true" \
+    -c "if !get(g:, 'volt_spec_ok', v:false) | cquit | endif" -c "qa!" || exit 1
+done
 
 for f in "${iters[@]}"; do
   path="tests/picker/iter_${f}.lua"
