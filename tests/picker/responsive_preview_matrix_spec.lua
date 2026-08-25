@@ -126,8 +126,8 @@ local widths = {
   { columns = 140, mode = "dual", tier = ">=120" },
 }
 local profiles = {
-  { name = "TUI", cell_aspect = 2.53 },
-  { name = "Neovide", cell_aspect = 2.44 },
+  { name = "TUI", cell_aspect = 3.70 },
+  { name = "Neovide", cell_aspect = 3.70 },
 }
 for _, width in ipairs(widths) do
   for _, profile in ipairs(profiles) do

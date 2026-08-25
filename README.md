@@ -129,6 +129,31 @@ require("volt-picker").select(items, { prompt = "Pick one:" }, function(choice)
 end)
 ```
 
+### Presentation forms
+
+The default `presentation.form = "overlay"` keeps the centered Picker/Preview
+composition and its one-row vertical breathing space. A semantic owner such as
+Router can instead project `form = "drawer"`: Volt uses the same Input/List
+renderer, keeps a single body region, attaches the envelope to the right edge,
+and places its body immediately after the three-row Input header. Width and
+height remain ordinary picker options, so applications retain their responsive
+sizing policy.
+
+```lua
+require("volt-picker").open("custom", {
+  width = 43,
+  height = vim.o.lines - 1,
+  presentation = {
+    form = "drawer",
+    preview_available = false,
+    preview_visible = false,
+    allocation = "list",
+    list_render = "full",
+    focus = "list",
+  },
+})
+```
+
 ### Keymaps
 
 | Key | Action |

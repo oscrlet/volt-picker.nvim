@@ -527,6 +527,7 @@ UI.__index = UI
 local PRESENTATION_ALLOCATIONS = { list = true, balanced = true, preview = true }
 local PRESENTATION_LIST_RENDERS = { full = true, compact = true }
 local PRESENTATION_FOCUS = { list = true, preview = true }
+local PRESENTATION_FORMS = { overlay = true, drawer = true }
 
 local function normalize_presentation(opts, preview_default)
   local requested = type(opts.presentation) == "table" and opts.presentation or {}
@@ -541,6 +542,7 @@ local function normalize_presentation(opts, preview_default)
   local focus = PRESENTATION_FOCUS[requested.focus] and requested.focus or "list"
   if not available or not visible then focus = "list" end
   return {
+    form = PRESENTATION_FORMS[requested.form] and requested.form or "overlay",
     preview_available = available,
     preview_visible = visible,
     allocation = allocation,
@@ -564,6 +566,42 @@ local function screen_width_cap(columns)
   -- Keep the four-column breathing room whenever the grid can afford it,
   -- but never manufacture a 40-column minimum wider than the actual screen.
   return math.max(1, columns - math.min(4, columns - 1))
+end
+
+-- A left Hint Rail is part of the picker envelope, not an overlay on top of
+-- an already-centred picker. Reserve its compact width before centring when
+-- the screen can afford the complete composition. This keeps tall GUI/TUI
+-- cells physically square without covering Query/List or silently hiding the
+-- Rail at otherwise-wide breakpoints.
+local HINT_PICKER_GAP = 2
+
+local function hint_segment_geometry(hints)
+  hints = hints or {}
+  local rows = math.max(1, tonumber(hints.icon_rows) or 3)
+  local outer_cols = math.max(6,
+    math.floor(rows * (tonumber(hints.cell_aspect) or 2) + 0.5))
+  if (outer_cols - strw("CTRL")) % 2 ~= 0 then outer_cols = outer_cols + 1 end
+  return rows, outer_cols
+end
+
+local function left_hint_reserve(hints, columns, picker_width)
+  if type(hints) ~= "table" or hints.placement ~= "left" then return 0 end
+  local _, width = hint_segment_geometry(hints)
+  local reserve = width + HINT_PICKER_GAP
+  return picker_width + reserve <= columns and reserve or 0
+end
+
+local function picker_origin_col(self)
+  if self.origin and self.origin.col then
+    return math.max(0, math.min(self.origin.col, vim.o.columns - self.total_width))
+  end
+  if self.presentation and self.presentation.form == "drawer" then
+    return math.max(0, vim.o.columns - self.total_width)
+  end
+  local reserve = left_hint_reserve(
+    self._hints_initial, vim.o.columns, self.total_width)
+  local envelope = self.total_width + reserve
+  return math.max(0, math.floor((vim.o.columns - envelope) / 2) + reserve)
 end
 
 function M.new(opts)
@@ -591,25 +629,26 @@ function M.new(opts)
     screen_h_cap
   )
 
-  -- iter AB: round height so (height - 6) is a multiple of 3 — list
+  local presentation = normalize_presentation(opts,
+    (opts.preview ~= false) and (opt("layout.preview", true) ~= false))
+  local vertical_chrome = presentation.form == "drawer" and 5 or 6
+
+  -- iter AB: round height so the list content is a multiple of 3 — list
   -- content area is consumed by N*3-row item blocks; any remainder
   -- shows as wasted space below the last item (the gap the user saw).
-  local content_h = math.max(3, height - 6)
-  height = (content_h - (content_h % 3)) + 6
+  local content_h = math.max(3, height - vertical_chrome)
+  height = (content_h - (content_h % 3)) + vertical_chrome
 
   -- iter Q geometry. The bounding box is `total_width × height`. Split:
   --   input  : top-left, 1 content row + 2 border rows = 3 visual rows.
   --   list   : below input with 1-row gap, content_h = (height - 4) - 2.
   --   preview: right column, full bounding-box height.
-  local cfg_preview     = opt("layout.preview",     true)
   local cfg_preview_pct = opt("layout.preview_pct", 0.5)
-  local presentation = normalize_presentation(opts,
-    (opts.preview ~= false) and (cfg_preview ~= false))
   -- Explicit presentation opts opt into the responsive projection. Legacy
   -- callers retain the historical dual-pane behavior until they adopt the
   -- semantic state API.
-  local mode = type(opts.presentation) == "table"
-      and responsive_mode(vim.o.columns) or "dual"
+  local mode = presentation.form == "drawer" and "single"
+      or (type(opts.presentation) == "table" and responsive_mode(vim.o.columns) or "dual")
   local preview_enabled = presentation.preview_visible and mode == "dual"
   if type(opts.presentation) ~= "table" and opts.preview == false then preview_enabled = false end
   local preview_pct = opts.preview_pct
@@ -633,11 +672,11 @@ function M.new(opts)
 
   -- iter W: no pane labels (content self-explanatory). Layout:
   --   input visual:     3 rows (border + content + border)
-  --   vertical gap:     1 row
+  --   vertical gap:     1 row in Overlay, none in Drawer
   --   list visual:      list_content + 2 borders
   --   total          =  H
-  -- ⇒ list_content = H - 6.
-  local list_content_h = math.max(1, height - 6)
+  -- ⇒ list_content = H - 6 (Overlay) or H - 5 (Drawer).
+  local list_content_h = math.max(1, height - vertical_chrome)
   local visible_count = math.max(1, math.floor(list_content_h / 3))
 
   local self = setmetatable({
@@ -999,9 +1038,12 @@ function UI:_reflow_presentation()
       and self.list_win and api.nvim_win_is_valid(self.list_win)) then return false end
   local input_pos = api.nvim_win_get_position(self.input_win)
   local list_pos = api.nvim_win_get_position(self.list_win)
-  local origin_col = self.origin and self.origin.col
-    or math.floor((vim.o.columns - self.total_width) / 2)
-  origin_col = math.max(0, math.min(origin_col, vim.o.columns - self.total_width))
+  if self.presentation.form == "drawer" then
+    list_pos[1] = input_pos[1] + 3
+  elseif list_pos[1] - input_pos[1] ~= 4 then
+    list_pos[1] = input_pos[1] + 4
+  end
+  local origin_col = picker_origin_col(self)
   local left_w, right_w = self:_presentation_widths()
   api.nvim_win_set_config(self.input_win, {
     relative = "editor", row = input_pos[1], col = origin_col, width = left_w,
@@ -1052,6 +1094,7 @@ function UI:set_presentation(patch, control)
   if patch.allocation ~= nil and not PRESENTATION_ALLOCATIONS[patch.allocation] then return false end
   if patch.list_render ~= nil and not PRESENTATION_LIST_RENDERS[patch.list_render] then return false end
   if patch.focus ~= nil and not PRESENTATION_FOCUS[patch.focus] then return false end
+  if patch.form ~= nil and not PRESENTATION_FORMS[patch.form] then return false end
   if patch.preview_available ~= nil then
     next_state.preview_available = patch.preview_available == true
   end
@@ -1065,12 +1108,14 @@ function UI:set_presentation(patch, control)
   end
   local changed = false
   for _, field in ipairs({
-    "preview_available", "preview_visible", "allocation", "list_render", "focus",
+    "form", "preview_available", "preview_visible", "allocation", "list_render", "focus",
   }) do
     if previous[field] ~= next_state[field] then changed = true; break end
   end
   if not changed then return true end
   self.presentation = next_state
+  self.responsive_mode = next_state.form == "drawer" and "single"
+      or (self.responsive_enabled and responsive_mode(vim.o.columns) or "dual")
   local ok = self:_reflow_presentation()
   local applied = ok and self:_apply_presentation_focus()
   if applied and not control.silent and self._on_presentation_change then
@@ -2403,7 +2448,8 @@ function UI:_install_input_autocmds()
     self._responsive_autocmd = api.nvim_create_autocmd("VimResized", {
       callback = function()
         if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then return end
-        self.responsive_mode = responsive_mode(vim.o.columns)
+        self.responsive_mode = self.presentation.form == "drawer" and "single"
+            or responsive_mode(vim.o.columns)
         local cap = screen_width_cap(vim.o.columns)
         self.total_width = math.min(
           self.preferred_width or math.max(120, math.floor(vim.o.columns * 0.8)), cap)
@@ -2493,9 +2539,11 @@ function UI:open()
   --   row origin_r        : input top border
   --   row origin_r + 1    : input content (single row, flush to both borders)
   --   row origin_r + 2    : input bottom border
+  -- Overlay:
   --   row origin_r + 3    : vertical gap (1 row)
   --   row origin_r + 4    : list top border
   --   row origin_r + 5    : list content start (items, no lead pad)
+  -- Drawer removes that breathing row, so List border/content start at +3/+4.
   -- Preview top border at origin_r, content from origin_r+1.
   local W, H = self.total_width, self.height
   -- iter AB: center against usable_lines (excludes cmdline + statusline)
@@ -2516,14 +2564,14 @@ function UI:open()
   local centered_r = math.floor((usable_lines - envelope_h) / 2) + top_chrome_rows
   local origin_r = self.origin and self.origin.row or centered_r
   origin_r = math.max(0, math.min(origin_r, usable_lines - H))
-  local origin_c = self.origin and self.origin.col or math.floor((vim.o.columns - W) / 2)
-  origin_c = math.max(0, math.min(origin_c, vim.o.columns - W))
+  local origin_c = picker_origin_col(self)
   local left_w  = self.left_w
   local right_w = self.right_w
 
-  local list_float_h = math.max(1, H - 6)        -- list_content only, no pad
+  local drawer = self.presentation.form == "drawer"
+  local list_float_h = self.list_content_h       -- list_content only, no pad
   local input_float_row = origin_r + 1
-  local list_float_row  = origin_r + 5
+  local list_float_row  = origin_r + (drawer and 4 or 5)
   local preview_float_row = origin_r + 1
   local preview_float_col = origin_c + left_w + 4
   local preview_content_h = math.max(1, H - 2)   -- top border + content + bot border = H visible
@@ -2650,14 +2698,8 @@ end
 -- the one-cell inset inside that envelope so GUI frontends do not turn a
 -- nominally square Hint into a wide card after padding is added.
 local function hint_geometry(hints)
-  local rows = math.max(1, tonumber(hints.icon_rows) or 3)
+  local rows, outer_cols = hint_segment_geometry(hints)
   local body_pad = 1
-  local outer_cols = math.max(6,
-    math.floor(rows * (tonumber(hints.cell_aspect) or 2) + 0.5))
-  -- Keep the complete Rail one width. If the measured body width cannot
-  -- center the four-cell CTRL modifier symmetrically, parity-adjust every
-  -- segment instead of widening only the header.
-  if (outer_cols - strw("CTRL")) % 2 ~= 0 then outer_cols = outer_cols + 1 end
   local icon_cols = math.max(3, outer_cols - body_pad * 2)
   outer_cols = icon_cols + body_pad * 2
   return rows, icon_cols, outer_cols, body_pad
@@ -2690,8 +2732,6 @@ end
 -- Keep the Hint rail in the same spatial rhythm as the Picker/Preview pair.
 -- This is measured in grid cells so it remains stable in terminal and GUI
 -- frontends regardless of their pixel-level font metrics.
-local HINT_PICKER_GAP = 2
-
 -- Shared Segmented Chrome separator. `orientation` describes the content
 -- flow, so a vertical Rail receives a horizontal divider and a horizontal
 -- Breadcrumb receives a vertical divider.

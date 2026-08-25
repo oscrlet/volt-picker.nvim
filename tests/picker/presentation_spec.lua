@@ -59,6 +59,43 @@ check("list rendering round-trips", snap.presentation and snap.presentation.list
 check("focus round-trips", snap.presentation and snap.presentation.focus == "list")
 close_active()
 
+-- Presentation form is backend geometry, not an application-local window
+-- trick. Drawer uses the same Input/List renderer, but right-anchors the
+-- envelope and removes the Overlay form's breathing row between them.
+do
+  local saved_columns = vim.o.columns
+  vim.o.columns = 140
+  h = picker.open("custom", {
+    width = 40,
+    height = 30,
+    items = { { text = "Explorer" }, { text = "Git Status" } },
+    preview = false,
+    presentation = {
+      form = "drawer",
+      preview_available = false,
+      preview_visible = false,
+      allocation = "list",
+      list_render = "full",
+      focus = "list",
+    },
+  })
+  assert(h)
+  vim.wait(80)
+  local input_pos = api.nvim_win_get_position(h.ui.input_win)
+  local input_cfg = api.nvim_win_get_config(h.ui.input_win)
+  local list_pos = api.nvim_win_get_position(h.ui.list_win)
+  check("drawer form round-trips through snapshot",
+    h.snapshot().presentation.form == "drawer")
+  check("drawer form attaches its visual envelope to the right edge",
+    input_pos[2] + input_cfg.width + 2 == vim.o.columns,
+    vim.inspect({ pos = input_pos, config = input_cfg, columns = vim.o.columns }))
+  check("drawer Body attaches directly below its three-row Header",
+    list_pos[1] - input_pos[1] == 3,
+    vim.inspect({ input = input_pos, list = list_pos }))
+  close_active()
+  vim.o.columns = saved_columns
+end
+
 -- Slice 2: wide layout reflows in place, preserving envelope + selection.
 local old_columns = vim.o.columns
 vim.o.columns = 140

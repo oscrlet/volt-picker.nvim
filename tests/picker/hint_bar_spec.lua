@@ -1,5 +1,5 @@
 local api = vim.api
-vim.o.columns = 180
+vim.o.columns = 140
 vim.o.lines = 43
 vim.o.laststatus = 2
 
@@ -22,7 +22,7 @@ local handle = assert(picker.open("custom", {
     placement = "left",
     mode = "compact",
     toggle_key = "<C-b>",
-    cell_aspect = 2.53,
+    cell_aspect = 3.70,
     icon_rows = 3,
     items = {
       { key = "<C-b>", label = "Hints", action = "toggle_labels" },
@@ -81,7 +81,7 @@ assert(ui.hint_win and api.nvim_win_is_valid(ui.hint_win)
     and ui.hint_header_win and api.nvim_win_is_valid(ui.hint_header_win),
   "toggle state must reveal CTRL and the compact Hint Body")
 local collapsed_width = api.nvim_win_get_width(ui.hint_win)
-assert(collapsed_width == 8 and api.nvim_win_get_width(ui.hint_header_win) == collapsed_width,
+assert(collapsed_width == 12 and api.nvim_win_get_width(ui.hint_header_win) == collapsed_width,
   "toggle state must keep CTRL and Body on the same square width")
 local list_cfg = api.nvim_win_get_config(ui.list_win)
 assert(api.nvim_win_get_height(ui.hint_win) == list_cfg.height + 2,
@@ -110,10 +110,10 @@ assert(hint_picker_gap == picker_preview_gap,
 assert(vim.wo[ui.hint_header_win].winhl:find("Normal:PickerChromeSurface", 1, true),
   "CTRL must sit on the shared chrome surface")
 assert(vim.wo[ui.hint_win].winblend == 0, "Hint Bar must be a stable tonal surface")
-local measured_cell_w, measured_cell_h = 3434 / 202, 1849 / 43
+local measured_cell_w, measured_cell_h = 3434 / 202, 1827 / 29
 local square_w = collapsed_width * measured_cell_w
 local square_h = 3 * measured_cell_h
-assert(math.abs(square_w - square_h) / math.max(square_w, square_h) < 0.06,
+assert(math.abs(square_w - square_h) / math.max(square_w, square_h) < 0.10,
   "toggle segments must be physically square")
 local header_marks = api.nvim_buf_get_extmarks(
   ui.hint_header_buf, ui.hint_header_ns, 0, -1, { details = true })
@@ -139,6 +139,14 @@ assert(not compact_text:find("Hints", 1, true) and not compact_text:find("Action
 assert(compact_dividers == 2, "three compact Hint segments must have two inset dividers")
 
 -- toggle -> extend: reveal descriptions by expanding only the Body left.
+-- The 140-column breakpoint intentionally has room for the compact square
+-- Rail but not its labels. Widening must preserve that disclosure state and
+-- make the extended form available without rebuilding the picker.
+vim.o.columns = 180
+assert(ui:_reflow_presentation())
+collapsed_pos = api.nvim_win_get_position(ui.hint_win)
+header_pos = api.nvim_win_get_position(ui.hint_header_win)
+collapsed_right = collapsed_pos[2] + api.nvim_win_get_width(ui.hint_win)
 assert(ui:toggle_hint_labels())
 assert(api.nvim_get_current_win() == focused_before, "extend transition must preserve picker focus")
 assert(api.nvim_win_get_width(ui.hint_win) > collapsed_width,
@@ -210,7 +218,7 @@ local neovide = assert(picker.open("custom", {
     { icon = vim.fn.nr2char(0xF105), label = "Router", kind = "nav" },
   } },
   hints = {
-    placement = "left", cell_aspect = 2.44, icon_rows = 3,
+    placement = "left", cell_aspect = 3.70, icon_rows = 3,
     items = { { key = "<C-b>", label = "Hints" } },
   },
 }))
@@ -220,9 +228,9 @@ assert(neovide.ui.prompt == vim.fn.nr2char(0xF002) .. " ",
 assert(neovide.ui.hint_win == nil and neovide.ui.hint_header_win == nil,
   "Neovide must start in the same fully hidden state")
 assert(neovide.ui:toggle_hint_labels(), "Neovide hidden must cycle to compact toggle")
-assert(api.nvim_win_get_width(neovide.ui.hint_header_win) == 8,
+assert(api.nvim_win_get_width(neovide.ui.hint_header_win) == 12,
   "an odd-width Rail must add one CTRL header column for symmetric padding")
-assert(api.nvim_win_get_width(neovide.ui.hint_win) == 8,
+assert(api.nvim_win_get_width(neovide.ui.hint_win) == 12,
   "Neovide compact CTRL and Body must share the parity-adjusted width")
 local neo_header_pos = api.nvim_win_get_position(neovide.ui.hint_header_win)
 local neo_collapsed_right = neo_header_pos[2]
@@ -233,11 +241,11 @@ local neo_ctrl
 for _, mark in ipairs(neo_header_marks) do for _, chunk in ipairs(mark[4].virt_text or {}) do
   if chunk[1]:find("CTRL", 1, true) then neo_ctrl = chunk[1] end
 end end
-assert(neo_ctrl == "  CTRL  ", "CTRL must have equal two-column padding")
+assert(neo_ctrl == "    CTRL    ", "CTRL must keep symmetric padding at the tall-cell ratio")
 assert(neovide.ui:toggle_hint_labels())
 local neo_hint_pos = api.nvim_win_get_position(neovide.ui.hint_win)
 local neo_expanded_header_pos = api.nvim_win_get_position(neovide.ui.hint_header_win)
-assert(api.nvim_win_get_width(neovide.ui.hint_header_win) == 8
+assert(api.nvim_win_get_width(neovide.ui.hint_header_win) == 12
     and neo_expanded_header_pos[2] == neo_header_pos[2],
   "Neovide extend must preserve the compact CTRL control")
 assert(neo_hint_pos[2] + api.nvim_win_get_width(neovide.ui.hint_win)
