@@ -496,6 +496,7 @@ local function build_session(source, opts)
   local ui = UI.new({
     width       = opts.width,
     height      = opts.height,
+    zindex      = opts.zindex,
     title       = opts.title or TITLES[source] or " Picker ",
     preview     = preview_enabled,
     preview_pct = opts.preview_pct,
@@ -1473,6 +1474,22 @@ end
 --
 local _menus = {}   -- menu_id → { handle = <build_session handle> }
 
+local function next_child_zindex(parent)
+  local highest = 50
+  local ui = parent and parent.ui
+  if type(ui) ~= "table" then return highest + 1 end
+  for key, win in pairs(ui) do
+    if type(key) == "string" and key:match("_win$")
+        and type(win) == "number" and api.nvim_win_is_valid(win) then
+      local cfg = api.nvim_win_get_config(win)
+      if cfg.relative ~= "" then
+        highest = math.max(highest, tonumber(cfg.zindex) or 50)
+      end
+    end
+  end
+  return highest + 1
+end
+
 --- @param parent_id any      id of the parent view the menu sits over
 --- @param spec table         { items, format, title?, keys?, on_choice, on_dismiss? }
 --- @return any               a synthetic menu view_id (parent stays active)
@@ -1514,6 +1531,7 @@ function M.new_menu(parent_id, spec)
     width   = layout.width,
     height  = layout.height,
     origin  = layout.origin,
+    zindex  = next_child_zindex(parent),
     -- router's custom keys pass through, plus <Esc> dismisses the menu (a full
     -- picker would otherwise treat <Esc> as just "exit insert" and stay open;
     -- the retired overlay closed on <Esc>, so preserve that menu ergonomic).

@@ -708,6 +708,11 @@ function M.new(opts)
     input_lead     = 1,                -- align query/status icons with selection rail
     right_pad      = 2,                -- iter T: trim _inner_w by 2 cells
     border         = opts.border or opt("layout.border", "rounded"),
+    -- Base stacking plane for this picker container. Nested pickers compute
+    -- this from their live parent so every child surface stays above every
+    -- parent surface, even when a host integration elevated the parent after
+    -- it was opened (for example Workbench's Router plane at zindex 200).
+    zindex         = tonumber(opts.zindex) or 50,
     title          = opts.title or " Files ",
     prompt         = opts.prompt or opt("input.prompt", " "),
     dir_style      = opts.dir_style or opt("display.dir_style", "right"),
@@ -2482,6 +2487,7 @@ function UI:_create_preview_win(width, row, col, height)
     height    = height,
     style     = "minimal",
     border    = self.border,
+    zindex    = self.zindex,
   })
   pcall(function()
     -- SignColumn mapped to the preview bg so the xpad-wide gutter below reads
@@ -2585,6 +2591,7 @@ function UI:open()
     height    = 1,  -- iter V/W: 1 row (content only, no inner pad)
     style     = "minimal",
     border    = self.border,
+    zindex    = self.zindex,
   })
   pcall(function()
     vim.wo[self.input_win].winhl = "Normal:PickerInputBg,FloatBorder:PickerInputBorder"
@@ -2601,6 +2608,7 @@ function UI:open()
     height    = list_float_h,
     style     = "minimal",
     border    = self.border,
+    zindex    = self.zindex,
   })
   pcall(function()
     vim.wo[self.list_win].winhl = "Normal:PickerListBg,FloatBorder:PickerListBorder"

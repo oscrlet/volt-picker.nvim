@@ -36,6 +36,18 @@ P.open("custom", { items = { { text = "parent-a" }, { text = "parent-b" } }, _te
 local parent = P._session
 local parent_id = P.active_view_id()
 
+-- Hosts may elevate the published parent after construction (Workbench puts
+-- Router on plane 200). A nested menu must sample that LIVE plane instead of
+-- falling back to Neovim's default 50, otherwise only whichever child window
+-- has focus peeks through while the parent's List hides the menu contents.
+for key, win in pairs(parent.ui) do
+  if type(key) == "string" and key:match("_win$")
+      and type(win) == "number" and vim.api.nvim_win_is_valid(win) then
+    local cfg = vim.api.nvim_win_get_config(win)
+    if cfg.relative ~= "" then vim.api.nvim_win_set_config(win, { zindex = 200 }) end
+  end
+end
+
 local chosen, dismissed
 local items = {
   { text = "Open in split",  k = "x" },
@@ -64,6 +76,13 @@ local menu_input_win = h and h.ui.input_win
 local menu_list_win = h and h.ui.list_win
 local menu_input_buf = h and h.ui.input_buf
 local menu_list_buf = h and h.ui.list_buf
+local menu_input_z = menu_input_win
+    and vim.api.nvim_win_get_config(menu_input_win).zindex or 0
+local menu_list_z = menu_list_win
+    and vim.api.nvim_win_get_config(menu_list_win).zindex or 0
+check("nested menu Input/List stay above an elevated parent",
+  menu_input_z > 200 and menu_list_z > 200,
+  vim.inspect({ input = menu_input_z, list = menu_list_z, parent = 200 }))
 local matched = 0
 pcall(function() matched = #h.matcher:get_matched() end)
 check("matcher populated all items (volt session, not static list)", matched == #items,
