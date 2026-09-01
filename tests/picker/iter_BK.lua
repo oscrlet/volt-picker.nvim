@@ -32,6 +32,7 @@ local orig_snacks = _G.Snacks
 _G.Snacks = {
   picker = function(source, sp_opts)
     snacks_calls[#snacks_calls + 1] = { source = source, opts = sp_opts }
+    return { source = source, closed = false }
   end,
 }
 
@@ -40,8 +41,9 @@ local handle = Picker.open("explorer", { cwd = "/tmp" })
 -- Restore global.
 _G.Snacks = orig_snacks
 
-check("M.open('explorer') returns nil (no volt handle)",
-  handle == nil, "expected nil, got " .. type(handle))
+check("M.open('explorer') returns the concrete Snacks session",
+  type(handle) == "table" and handle.source == "explorer",
+  "expected Snacks handle, got " .. type(handle))
 check("Snacks.picker was called once",
   #snacks_calls == 1,
   "call count = " .. tostring(#snacks_calls))
@@ -73,6 +75,34 @@ do
   if ok_h and files_handle then
     pcall(function() files_handle.teardown() end)
   end
+end
+
+-- 4. Transitioning from a live Volt view is an explicit container handoff:
+--    the old view closes as `replaced` and the Snacks session is returned.
+do
+  local close_reason
+  local volt = Picker.open("files", {
+    cwd = vim.fn.expand("~/.config/nvim"),
+    preview = false,
+    on_close = function(reason) close_reason = reason end,
+  })
+  local saved = _G.Snacks
+  local snack = { source = "explorer", closed = false }
+  _G.Snacks = {
+    picker = function() return snack end,
+  }
+  local fallback = Picker.open("explorer", { cwd = "/tmp" })
+  vim.wait(100, function() return close_reason ~= nil end)
+  _G.Snacks = saved
+
+  check("fallback handoff returns the Snacks session",
+    fallback == snack, "wrong session")
+  check("fallback handoff closes the Volt view as replaced",
+    close_reason == "replaced", "reason=" .. tostring(close_reason))
+  check("fallback handoff clears Volt's internal active View",
+    not Picker.is_alive() and Picker.active_view() == nil,
+    "Volt View still alive")
+  if volt and volt.teardown then pcall(volt.teardown) end
 end
 
 io.write(("%d/%d PASS\n"):format(pass, pass + fail))

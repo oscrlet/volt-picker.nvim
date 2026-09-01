@@ -81,6 +81,16 @@ check("M._session populated after M.open",
 check("M.is_alive() true after M.open",
   P.is_alive() == true,
   "got " .. tostring(P.is_alive()))
+check("published handle carries the stable View id",
+  P._session.handle and P._session.handle.id == P._session.id,
+  "handle=" .. tostring(P._session.handle and P._session.handle.id)
+    .. " view=" .. tostring(P._session.id))
+check("M.is_alive(handle) targets the published View",
+  P.is_alive(P._session.handle) == true,
+  "got " .. tostring(P.is_alive(P._session.handle)))
+check("M.is_alive(stale handle) cannot target the current View",
+  P.is_alive({ id = P._session.id + 1 }) == false,
+  "stale handle reported alive")
 -- Tear down for next test
 if P._session and P._session.teardown then pcall(P._session.teardown) end
 check("teardown clears M._session",
@@ -89,6 +99,18 @@ check("teardown clears M._session",
 check("M.is_alive() false after teardown",
   P.is_alive() == false,
   "got " .. tostring(P.is_alive()))
+
+-- A stale Router-owned handle must never destroy a newer standalone View.
+P.open("files", { dirs = { vim.uv.cwd() }, _test_no_wait = true })
+local stale = P._session.handle
+P.destroy(stale, "abort")
+P.open("buffers", { _test_no_wait = true })
+local current = P._session.handle
+P.destroy(stale, "abort")
+check("destroy(stale handle) cannot close the current View",
+  P.is_alive(current) == true,
+  "current View was destroyed")
+if P._session and P._session.teardown then pcall(P._session.teardown) end
 
 io.write(("%d/%d PASS\n"):format(pass, pass + fail))
 

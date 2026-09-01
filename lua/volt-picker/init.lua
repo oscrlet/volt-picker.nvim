@@ -72,10 +72,10 @@ end
 --            opts_ref, handle, teardown, on_pattern_change, on_confirm }
 --                                  -- impl fields preserved across the refactor
 -- View.origin = { win, buf, cwd, cword, roots } is sampled before UI steals
--- focus and frozen for the view's lifetime. `M._session` stays the canonical
--- name through the refactor (router still reads it; old specs assign it
--- directly), so it is the single source of truth — the alias seams below are
--- thin readers over it, never a second copy that could go stale.
+-- focus and frozen for the view's lifetime. `M._session` is Volt's internal
+-- current-View registry and the standalone M.open() compatibility seam.
+-- Router owns the opaque handle returned by M.open() and passes that exact
+-- handle back for lifecycle operations; it no longer reads this singleton.
 -- See docs/picker-impl-plan.md 阶段0 + docs/picker-team-charter.md §8.7.
 M._session = nil
 
@@ -94,8 +94,12 @@ end
 --- True iff a picker session exists AND both its input buffer and input
 --- window are still valid (so the next M.open() can safely update in
 --- place instead of building a new session).
-function M.is_alive()
+function M.is_alive(session)
   local s = M._session
+  if session ~= nil then
+    local id = type(session) == "table" and session.id or session
+    if id == nil or not s or s.id ~= id then return false end
+  end
   if not s or not s.ui then return false end
   local b, w = s.ui.input_buf, s.ui.input_win
   return b ~= nil and w ~= nil
@@ -185,6 +189,28 @@ local function child_menu_layout(parent_ui)
     col = math.max(0, pos[2]),
   }
   return layout
+end
+
+-- Explicit compatibility handoff for window-bound Snacks sources. This is a
+-- container replacement, not a Volt content rebuild: Router normally handles
+-- it in router.backends.volt before reaching M.open(), while standalone Volt
+-- callers use this seam directly.
+local function open_fallback(source, opts)
+  local provider = type(_G.Snacks) == "table" and _G.Snacks.picker or nil
+  if provider then
+    local sp_opts = {}
+    if opts.cwd     then sp_opts.cwd     = opts.cwd     end
+    if opts.dirs    then sp_opts.dirs    = opts.dirs    end
+    if opts.pattern then sp_opts.pattern = opts.pattern end
+    if type(provider) == "function" then
+      return provider(source, sp_opts)
+    elseif type(provider.pick) == "function" then
+      return provider.pick(source, sp_opts)
+    end
+  end
+  vim.notify("picker: fallback source '" .. source
+    .. "' requires Snacks.picker (not loaded)", vim.log.levels.WARN)
+  return nil
 end
 M._resolve_preview = resolve_preview  -- test/observability hook
 
@@ -436,8 +462,9 @@ end
 ---@param source string
 ---@param opts table?
 --- iter BL: extracted from M.open. Builds a fresh picker session end-to-end
---- and publishes it as M._session for later in-place update by M.open's
---- router. Returns the handle (or nil for fallback / error paths).
+--- and publishes it as M._session for later in-place update by M.open's reuse
+--- dispatch. Returns the concrete Volt or compatibility-backend handle (nil
+--- only on resolution/provider errors).
 local function build_session(source, opts)
   opts = opts or {}
   opts.source_root = M.source_root(source, opts)
@@ -448,19 +475,7 @@ local function build_session(source, opts)
   -- Forward only safe, position-independent opts (cwd / dirs / pattern) so
   -- volt-specific keys (on_confirm, finder, items, …) don't bleed in.
   if type(source) == "string" and M.FALLBACK_SOURCES[source] then
-    local ok_sp = type(_G.Snacks) == "table"
-        and type(_G.Snacks.picker) == "function"
-    if ok_sp then
-      local sp_opts = {}
-      if opts.cwd     then sp_opts.cwd     = opts.cwd     end
-      if opts.dirs    then sp_opts.dirs    = opts.dirs    end
-      if opts.pattern then sp_opts.pattern = opts.pattern end
-      _G.Snacks.picker(source, sp_opts)
-    else
-      vim.notify("picker: fallback source '" .. source
-        .. "' requires Snacks.picker (not loaded)", vim.log.levels.WARN)
-    end
-    return nil
+    return open_fallback(source, opts)
   end
 
   -- iter AK (Phase-0): custom-items mode. opts.items (table | fn).
@@ -597,8 +612,8 @@ local function build_session(source, opts)
     -- iter BL: drop the singleton so the next M.open() builds fresh.
     -- Nested sub-pickers (action menu / vim.ui.select) never published
     -- themselves; their teardown must not nil out the parent's pointer.
-    -- 阶段2 PC-1.3 TODO: 阶段3 把所有权移交 router 持 _active_session 时,这行
-    -- 必删 —— 届时 destroy 由 router 同步调,picker 不再自 nil 单例。
+    -- Clear only Volt's internal registry. Router owns the returned handle and
+    -- clears its own active-session slot before invoking destroy().
     if not state.no_publish then
       M._session = nil
     end
@@ -1015,6 +1030,7 @@ local function build_session(source, opts)
   end
 
   handle = {
+    id                       = view_id,
     ui                       = ui,
     matcher                  = matcher,
     teardown                 = teardown,
@@ -1273,6 +1289,14 @@ end
 function M.destroy(view, reason)
   view = view or M._session
   if not view then return end
+  -- Router owns the opaque handle returned by open(); resolve it back to the
+  -- internal View so the destroy reason reaches the canonical close callback.
+  -- A stale handle deliberately resolves to nil and cannot close a newer View.
+  if type(view) == "number" or (type(view) == "table" and view.id ~= nil) then
+    local id = type(view) == "table" and view.id or view
+    view = resolve_view(id)
+    if not view then return end
+  end
   view._destroy_reason = reason
   if type(view.teardown) == "function" then
     pcall(view.teardown)
@@ -1597,13 +1621,11 @@ end
 ---   - STREAMING[source] async ........... in-place
 ---   - dynamic snacks_async fallback ..... in-place
 ---
---- Deferred (rebuilds via teardown + build_session — see TODOs below):
----   - live grep (opts.live + grep): full debounce/cancel pipeline lives
----     inside on_pattern_change_live, which is captured at build time. A
----     proper in-place swap to/from live mode needs that closure to be
----     re-wired, which is best done by extracting populate_session and is
----     out of scope for T6.
----   - FALLBACK_SOURCES (explorer): always rebuild (snacks owns the win).
+--- Container compatibility handoff (not a content rebuild):
+---   - FALLBACK_SOURCES (explorer) replaces the Volt container with the
+---     window-bound Snacks picker. Router normally performs this at its
+---     backend boundary. Live/standard grep transitions are in-place rebuilds
+---     on the same windows via populate_session below.
 function M.update_session(source, opts)
   opts = opts or {}
   opts.source_root = M.source_root(source, opts)
@@ -1711,15 +1733,13 @@ function M.update_session(source, opts)
     opts.live = true
   end
 
-  -- 阶段2 C2: FALLBACK sources (explorer) are window-bound to snacks and
-  -- still rebuild via teardown+build (snacks owns the window; 阶段3 moves
-  -- this to router-direct). These stay on the teardown path. The old
-  -- abort-skip side channel is GONE — after 阶段1 the router drives on_close
-  -- and decides abort; the picker no longer pre-empts it. (Charter contract
-  -- #7: rebuild no longer dispatches any reason to router.)
+  -- A direct standalone Volt transition to a window-bound Snacks source is
+  -- an explicit container handoff, not an in-place/rebuild dispatch. Router
+  -- normally intercepts this at router.backends.volt; keep the standalone
+  -- seam deterministic and report replacement rather than a false abort.
   if type(source) == "string" and M.FALLBACK_SOURCES[source] then
-    pcall(s.teardown)
-    return build_session(source, opts)
+    M.destroy(s, "replaced")
+    return open_fallback(source, opts)
   end
 
   -- 阶段2 C2: live<->standard grep flip is now an IN-PLACE rebuild on the
