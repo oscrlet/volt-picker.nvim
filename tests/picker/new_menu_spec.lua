@@ -35,6 +35,17 @@ P = reload()
 P.open("custom", { items = { { text = "parent-a" }, { text = "parent-b" } }, _test_no_wait = true })
 local parent = P._session
 local parent_id = P.active_view_id()
+local transition_begins, transition_finishes = 0, 0
+local original_begin = parent.ui._begin_presentation_transition
+local original_finish = parent.ui._finish_presentation_transition
+parent.ui._begin_presentation_transition = function(self, ...)
+  transition_begins = transition_begins + 1
+  return original_begin(self, ...)
+end
+parent.ui._finish_presentation_transition = function(self, ...)
+  transition_finishes = transition_finishes + 1
+  return original_finish(self, ...)
+end
 
 -- Hosts may elevate the published parent after construction (Workbench puts
 -- Router on plane 200). A nested menu must sample that LIVE plane instead of
@@ -67,6 +78,10 @@ check("new_menu returns a synthetic menu id", type(mid) == "string" and mid:matc
 check("parent M._session UNCHANGED (no_publish)", P._session == parent, "M._session clobbered")
 check("active_view_id still the parent", P.active_view_id() == parent_id, "active id changed")
 check("menu reports open", P._menu_is_open(mid) == true, "menu not open")
+check("menu construction is one shielded parent-envelope transaction",
+  transition_begins == 1 and transition_finishes == 1
+    and parent.ui._presentation_transition_shield == nil,
+  vim.inspect({ begins = transition_begins, finishes = transition_finishes }))
 
 -- ─── it is a REAL matcher-backed picker (not a static overlay) ───────────
 local h = P._menu_handle(mid)
@@ -107,6 +122,11 @@ check("confirm wipes every child-menu buffer",
     and not vim.api.nvim_buf_is_valid(menu_list_buf),
   vim.inspect({ input = menu_input_buf, list = menu_list_buf }))
 check("parent still alive after confirm", P.is_alive() and P._session == parent, "parent lost")
+check("menu confirm restores parent focus before revealing it",
+  transition_begins == 2 and transition_finishes == 2
+    and vim.api.nvim_get_current_win() == parent.ui.input_win,
+  vim.inspect({ begins = transition_begins, finishes = transition_finishes,
+    current = vim.api.nvim_get_current_win(), input = parent.ui.input_win }))
 
 -- ─── dismiss (abort): on_dismiss("dismissed_overlay"), no choice ─────────
 chosen, dismissed = nil, nil
@@ -123,6 +143,11 @@ check("dismiss reason == dismissed_overlay", dismissed == "dismissed_overlay",
   "got " .. tostring(dismissed))
 check("on_choice NOT fired on dismiss", chosen == nil, "choice fired on dismiss")
 check("parent survives dismiss", P.is_alive() and P._session == parent, "parent lost")
+check("menu dismiss is one shielded parent-focus transaction",
+  transition_begins == 4 and transition_finishes == 4
+    and vim.api.nvim_get_current_win() == parent.ui.input_win,
+  vim.inspect({ begins = transition_begins, finishes = transition_finishes,
+    current = vim.api.nvim_get_current_win(), input = parent.ui.input_win }))
 
 if P._session and P._session.teardown then pcall(P._session.teardown) end
 

@@ -780,6 +780,13 @@ function M.new(opts)
     _preview_last_key     = nil,
     _preview_render_pending = false,
 
+    -- Presentation changes are multi-grid transactions. Neovide can paint
+    -- every window mutation, so keep one neutral envelope above the component
+    -- grids until geometry, content and focus describe the same generation.
+    _presentation_transition_generation = 0,
+    _presentation_transition_shield = nil,
+    _preview_transition_generation = nil,
+
     -- pattern-change coalesce (fast-typing perf)
     _pending_pattern        = nil,
     _pattern_flush_pending  = false,
@@ -790,6 +797,95 @@ end
 
 function UI:get_presentation()
   return vim.deepcopy(self.presentation)
+end
+
+local function flush_redraw()
+  if type(api.nvim__redraw) == "function" then
+    pcall(api.nvim__redraw, { flush = true })
+  else
+    pcall(vim.cmd, "redraw")
+  end
+end
+
+function UI:_begin_presentation_transition()
+  self._presentation_transition_generation =
+    (self._presentation_transition_generation or 0) + 1
+  local generation = self._presentation_transition_generation
+  local existing = self._presentation_transition_shield
+  if existing and api.nvim_win_is_valid(existing) then return generation end
+  if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then
+    return generation
+  end
+
+  local input_cfg = api.nvim_win_get_config(self.input_win)
+  local input_top = math.max(0,
+    math.floor(tonumber(input_cfg.row) or 0) - 1)
+  local top = input_top
+  local status = self.status_left_win
+  if status and api.nvim_win_is_valid(status) then
+    local status_cfg = api.nvim_win_get_config(status)
+    top = math.min(top, math.max(0,
+      math.floor(tonumber(status_cfg.row) or top)))
+  end
+  local left = math.max(0, math.floor(tonumber(input_cfg.col) or 0))
+  local width = math.min(self.total_width,
+    math.max(vim.o.columns - left, 1))
+  local height = math.min(self.height + input_top - top,
+    math.max(vim.o.lines - top - 1, 1))
+
+  local zindex = tonumber(input_cfg.zindex) or self.zindex or 50
+  for _, key in ipairs({
+    "input_win", "list_win", "preview_win", "status_left_win",
+    "status_right_win", "hint_win", "hint_header_win",
+  }) do
+    local win = self[key]
+    if win and api.nvim_win_is_valid(win) then
+      zindex = math.max(zindex,
+        tonumber(api.nvim_win_get_config(win).zindex) or 0)
+    end
+  end
+
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  local ok, shield = pcall(api.nvim_open_win, buf, false, {
+    relative = "editor",
+    row = top,
+    col = left,
+    width = width,
+    height = height,
+    style = "minimal",
+    focusable = false,
+    noautocmd = true,
+    border = "none",
+    -- Leave enough headroom for a complete incoming nested picker to be built
+    -- below the shield even when it occupies the next few semantic planes.
+    zindex = zindex + 32,
+  })
+  if ok then
+    self._presentation_transition_shield = shield
+    vim.wo[shield].winhl =
+      "Normal:PickerListBg,NormalNC:PickerListBg,EndOfBuffer:PickerListBg"
+    pcall(api.nvim_win_set_var, shield,
+      "volt_picker_presentation_transition_shield", true)
+    flush_redraw()
+  elseif api.nvim_buf_is_valid(buf) then
+    pcall(api.nvim_buf_delete, buf, { force = true })
+  end
+  return generation
+end
+
+function UI:_finish_presentation_transition(generation)
+  if generation ~= nil
+      and generation ~= self._presentation_transition_generation then return end
+  local shield = self._presentation_transition_shield
+  if not (shield and api.nvim_win_is_valid(shield)) then
+    self._presentation_transition_shield = nil
+    return
+  end
+  flush_redraw()
+  pcall(api.nvim_win_close, shield, true)
+  self._presentation_transition_shield = nil
+  flush_redraw()
 end
 
 function UI:_presentation_widths()
@@ -1133,6 +1229,16 @@ function UI:set_presentation(patch, control)
     if previous[field] ~= next_state[field] then changed = true; break end
   end
   if not changed then return true end
+  local transition = self:_begin_presentation_transition()
+
+  -- Return cursor ownership before a focused Preview can be resized or
+  -- destroyed. Otherwise Neovim briefly selects the caller and Neovide
+  -- rasterizes that physical cursor before Input receives focus.
+  if previous.focus == "preview" and next_state.focus ~= "preview"
+      and self.input_win and api.nvim_win_is_valid(self.input_win) then
+    pcall(api.nvim_set_current_win, self.input_win)
+    pcall(vim.cmd, "startinsert")
+  end
   self.presentation = next_state
   self.row_height = next_state.list_density == "compact" and 1 or 3
   self.visible_count = math.max(1,
@@ -1142,6 +1248,11 @@ function UI:set_presentation(patch, control)
       or (self.responsive_enabled and responsive_mode(vim.o.columns) or "dual")
   local ok = self:_reflow_presentation()
   local applied = ok and self:_apply_presentation_focus()
+  if self._preview_render_pending then
+    self._preview_transition_generation = transition
+  else
+    self:_finish_presentation_transition(transition)
+  end
   if applied and not control.silent and self._on_presentation_change then
     pcall(self._on_presentation_change, self:get_presentation())
   end
@@ -2280,8 +2391,14 @@ function UI:set_preview(item)
     local pending = self._preview_pending_item
     if pending ~= item then return end
     self._preview_pending_item = nil
-    self:_render_preview(item)
+    local rendered, render_error = pcall(self._render_preview, self, item)
     self._preview_render_pending = false
+    local transition = self._preview_transition_generation
+    self._preview_transition_generation = nil
+    if transition ~= nil then self:_finish_presentation_transition(transition) end
+    if not rendered then
+      vim.schedule(function() error(render_error) end)
+    end
   end, 30)
 end
 
@@ -3457,6 +3574,8 @@ end
 function UI:close()
   self._preview_pending_item = nil
   self._preview_render_pending = false
+  self._preview_transition_generation = nil
+  self:_finish_presentation_transition()
   if self._responsive_autocmd then
     pcall(api.nvim_del_autocmd, self._responsive_autocmd)
     self._responsive_autocmd = nil
