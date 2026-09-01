@@ -318,4 +318,52 @@ for _, mark in ipairs(status_marks) do for _, chunk in ipairs(mark[4].virt_text 
 end end
 assert(has_focus, "context Action Menu must use Hint focus emphasis in top chrome")
 context.teardown()
+
+local configured = assert(picker.open("custom", {
+  width = 100,
+  items = { { text = "alpha" } },
+  hints = {
+    placement = "left",
+    form = "rail",
+    modifier = "CMD",
+    gap = 3,
+    icon_rows = 3,
+    cell_aspect = 2,
+    body_padding = 2,
+    divider = false,
+    items = {
+      { key = "<C-b>", suffix = "B", label = "Hints" },
+      { key = "<C-p>", suffix = "P", label = "Preview" },
+    },
+  },
+}))
+vim.wait(50)
+assert(configured.ui:toggle_hint_labels())
+local configured_header = ""
+for _, mark in ipairs(api.nvim_buf_get_extmarks(
+    configured.ui.hint_header_buf, configured.ui.hint_header_ns,
+    0, -1, { details = true })) do
+  for _, chunk in ipairs(mark[4].virt_text or {}) do configured_header = configured_header .. chunk[1] end
+end
+assert(configured_header:find("CMD", 1, true)
+    and not configured_header:find("CTRL", 1, true),
+  "the generic Rail must project a configured modifier")
+local configured_hint_pos = api.nvim_win_get_position(configured.ui.hint_win)
+local configured_input_pos = api.nvim_win_get_position(configured.ui.input_win)
+assert(configured_input_pos[2]
+    - (configured_hint_pos[2] + api.nvim_win_get_width(configured.ui.hint_win)) == 3,
+  "the generic Rail must project a configured host gap")
+assert(api.nvim_win_get_height(configured.ui.hint_win)
+    == api.nvim_win_get_config(configured.ui.list_win).height + 4,
+  "the generic Rail must project configurable Body padding")
+local configured_dividers = 0
+for _, mark in ipairs(api.nvim_buf_get_extmarks(
+    configured.ui.hint_buf, configured.ui.hint_ns, 0, -1, { details = true })) do
+  for _, chunk in ipairs(mark[4].virt_text or {}) do
+    if chunk[2] == "PickerChromeDivider" then configured_dividers = configured_dividers + 1 end
+  end
+end
+assert(configured_dividers == 0,
+  "the generic Rail must allow hosts to disable segment dividers")
+configured.teardown()
 print("volt Hint Bar contract: ok")

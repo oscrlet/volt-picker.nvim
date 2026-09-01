@@ -5,7 +5,7 @@
 --   * input float  — own buf, own border, winhl=PickerInputBg
 --       1-line buf `<lead><prompt><pat>`; cursor lives on lnum 1.
 --   * list float   — own buf, own border, winhl=PickerListBg
---       volt-rendered list (visible_count*3 buf rows, no inner pad).
+--       volt-rendered list (one or three rows per target, no inner pad).
 --   * preview float — own buf, own border, winhl=PickerPreviewBg
 --       ts-highlighted scratch buf, number=on.
 --   * selection state, scroll top, match-position highlight, preview pane.
@@ -31,8 +31,7 @@
 --     delta from picker-visual-layering.md §2.1 (mid / sink / raised).
 --   * Cursor always lives in `input_win` on lnum 2 (insert mode). The list and
 --     preview wins are unfocused.
---   * `_apply_sel_bg` paints the content row of the selected item; with the
---     leading pad row in list buf, the offset is `(cursor - top) * 3 + 2`.
+--   * `_apply_sel_bg` paints the complete density-selected target block.
 --   * Vertical row gap between input and list = 1 row (iter T.2).
 --   * Inner padding: 1 leading + 1 trailing pad row in each pane; horizontal
 --     right pad of 2 cells trimmed off _inner_w. Left pad already lead=3.
@@ -526,6 +525,7 @@ UI.__index = UI
 
 local PRESENTATION_ALLOCATIONS = { list = true, balanced = true, preview = true }
 local PRESENTATION_LIST_RENDERS = { full = true, compact = true }
+local PRESENTATION_LIST_DENSITIES = { comfortable = true, compact = true }
 local PRESENTATION_FOCUS = { list = true, preview = true }
 local PRESENTATION_FORMS = { overlay = true, drawer = true }
 
@@ -538,6 +538,8 @@ local function normalize_presentation(opts, preview_default)
       and requested.allocation or "balanced"
   local list_render = PRESENTATION_LIST_RENDERS[requested.list_render]
       and requested.list_render or (allocation == "preview" and "compact" or "full")
+  local list_density = PRESENTATION_LIST_DENSITIES[requested.list_density]
+      and requested.list_density or "comfortable"
   visible = available and visible == true
   local focus = PRESENTATION_FOCUS[requested.focus] and requested.focus or "list"
   if not available or not visible then focus = "list" end
@@ -547,6 +549,7 @@ local function normalize_presentation(opts, preview_default)
     preview_visible = visible,
     allocation = allocation,
     list_render = list_render,
+    list_density = list_density,
     focus = focus,
   }
 end
@@ -573,7 +576,13 @@ end
 -- the screen can afford the complete composition. This keeps tall GUI/TUI
 -- cells physically square without covering Query/List or silently hiding the
 -- Rail at otherwise-wide breakpoints.
-local HINT_PICKER_GAP = 2
+local DEFAULT_HINT_PICKER_GAP = 2
+
+local function hint_picker_gap(hints)
+  return math.max(0,
+    math.floor(tonumber(type(hints) == "table" and hints.gap)
+      or DEFAULT_HINT_PICKER_GAP))
+end
 
 local function hint_segment_geometry(hints)
   hints = hints or {}
@@ -587,7 +596,7 @@ end
 local function left_hint_reserve(hints, columns, picker_width)
   if type(hints) ~= "table" or hints.placement ~= "left" then return 0 end
   local _, width = hint_segment_geometry(hints)
-  local reserve = width + HINT_PICKER_GAP
+  local reserve = width + hint_picker_gap(hints)
   return picker_width + reserve <= columns and reserve or 0
 end
 
@@ -632,12 +641,12 @@ function M.new(opts)
   local presentation = normalize_presentation(opts,
     (opts.preview ~= false) and (opt("layout.preview", true) ~= false))
   local vertical_chrome = presentation.form == "drawer" and 5 or 6
+  local row_height = presentation.list_density == "compact" and 1 or 3
 
-  -- iter AB: round height so the list content is a multiple of 3 — list
-  -- content area is consumed by N*3-row item blocks; any remainder
-  -- shows as wasted space below the last item (the gap the user saw).
-  local content_h = math.max(3, height - vertical_chrome)
-  height = (content_h - (content_h % 3)) + vertical_chrome
+  -- Round the Body to complete target blocks. Comfortable targets retain the
+  -- established three-cell rhythm; compact tree/git views consume one row.
+  local content_h = math.max(row_height, height - vertical_chrome)
+  height = (content_h - (content_h % row_height)) + vertical_chrome
 
   -- iter Q geometry. The bounding box is `total_width × height`. Split:
   --   input  : top-left, 1 content row + 2 border rows = 3 visual rows.
@@ -677,7 +686,7 @@ function M.new(opts)
   --   total          =  H
   -- ⇒ list_content = H - 6 (Overlay) or H - 5 (Drawer).
   local list_content_h = math.max(1, height - vertical_chrome)
-  local visible_count = math.max(1, math.floor(list_content_h / 3))
+  local visible_count = math.max(1, math.floor(list_content_h / row_height))
 
   local self = setmetatable({
     -- geometry
@@ -702,6 +711,7 @@ function M.new(opts)
     _on_presentation_context = opts.on_presentation_context,
     _on_dismiss = opts.on_dismiss,
     visible_count  = visible_count,
+    row_height     = row_height,
     xpad           = 1,                -- volt's left padding (extmark offset)
     inner_pad      = 2,
     lead           = 1 + 2,            -- xpad + inner_pad
@@ -1098,6 +1108,8 @@ function UI:set_presentation(patch, control)
   local next_state = vim.tbl_extend("force", self.presentation, patch)
   if patch.allocation ~= nil and not PRESENTATION_ALLOCATIONS[patch.allocation] then return false end
   if patch.list_render ~= nil and not PRESENTATION_LIST_RENDERS[patch.list_render] then return false end
+  if patch.list_density ~= nil
+      and not PRESENTATION_LIST_DENSITIES[patch.list_density] then return false end
   if patch.focus ~= nil and not PRESENTATION_FOCUS[patch.focus] then return false end
   if patch.form ~= nil and not PRESENTATION_FORMS[patch.form] then return false end
   if patch.preview_available ~= nil then
@@ -1113,12 +1125,17 @@ function UI:set_presentation(patch, control)
   end
   local changed = false
   for _, field in ipairs({
-    "form", "preview_available", "preview_visible", "allocation", "list_render", "focus",
+    "form", "preview_available", "preview_visible", "allocation", "list_render",
+    "list_density", "focus",
   }) do
     if previous[field] ~= next_state[field] then changed = true; break end
   end
   if not changed then return true end
   self.presentation = next_state
+  self.row_height = next_state.list_density == "compact" and 1 or 3
+  self.visible_count = math.max(1,
+    math.floor(self.list_content_h / self.row_height))
+  self:_recompute_top()
   self.responsive_mode = next_state.form == "drawer" and "single"
       or (self.responsive_enabled and responsive_mode(vim.o.columns) or "dual")
   local ok = self:_reflow_presentation()
@@ -1525,7 +1542,9 @@ function UI:_build_list(_buf)
   -- pad rows need a sel_bg fill too (a plain `pad` is hl-less and would fall
   -- through to listbg, hiding the line_hl → only the hl_eol tail would tint).
   local mark_pad = { { string.rep(" ", inner_w), "PickerSelBg" } }
-  -- iter V: no leading pad row — content flush with top border.
+  local comfortable = (self.row_height or 3) == 3
+  -- Comfortable targets are pad/content/pad. Compact targets retain the same
+  -- formatter and selection semantics but occupy one physical grid row.
   for i = self.top, self.top + count - 1 do
     local entry = self.matched[i]
     if entry then
@@ -1534,13 +1553,11 @@ function UI:_build_list(_buf)
       if is_sel then p = sel_pad
       elseif self:is_marked(entry.item) then p = mark_pad
       else p = pad end
-      lines[#lines + 1] = p
+      if comfortable then lines[#lines + 1] = p end
       lines[#lines + 1] = self:_build_item_row(entry, is_sel)
-      lines[#lines + 1] = p
+      if comfortable then lines[#lines + 1] = p end
     else
-      lines[#lines + 1] = pad
-      lines[#lines + 1] = pad
-      lines[#lines + 1] = pad
+      for _ = 1, self.row_height or 3 do lines[#lines + 1] = pad end
     end
   end
   return lines
@@ -1548,15 +1565,12 @@ end
 
 -- ─── Selection bg ─────────────────────────────────────────────────────────────
 
--- Paint the full-block selection highlight on the 3-row block at visible
--- slot `rel`: line_hl_group=PickerSelBg on all 3 rows (top pad, content,
--- bottom pad), hl_eol so the bg reaches the inner right edge past the last
--- segment. The rail (left ▌) and mark (right ▐) are coloured glyphs sitting ON
--- this block. The leftmost `xpad` column stays background so the rail is the
--- visual START of the highlight (mirrored on the right by the ▐ marker's
--- matching xpad-wide trailing pad — see _apply_mark_glyphs).
+-- Paint the complete density-selected target block at visible slot `rel`.
+-- Comfortable covers top pad/content/bottom pad; compact covers only content.
+-- The rail (left ▌) and mark (right ▐) sit on that same block.
 function UI:_paint_sel_block(rel)
-  local base = rel * 3
+  local row_height = self.row_height or 3
+  local base = rel * row_height
   local xpad = self.xpad or 1
   local pad  = string.rep(" ", xpad)
   -- Right edge: trim the same `xpad` columns the left side reserves, so the
@@ -1565,7 +1579,7 @@ function UI:_paint_sel_block(rel)
   -- past a marked row above/below (whose ▐ already reserves the right pad).
   local win_w = (self.list_win and api.nvim_win_is_valid(self.list_win))
     and api.nvim_win_get_width(self.list_win) or nil
-  for r = base, base + 2 do
+  for r = base, base + row_height - 1 do
     pcall(api.nvim_buf_set_extmark, self.list_buf, self.sel_ns, r, 0, {
       line_hl_group = "PickerSelBg",
       hl_eol = true,
@@ -1631,10 +1645,9 @@ function UI:_apply_mark_glyphs()
   for i = self.top, self.top + count - 1 do
     local entry = self.matched[i]
     if entry and self:is_marked(entry.item) then
-      -- Paint on all 3 rows of the block so the marker is a full-height bar,
-      -- matching the left cursor rail (which is 3 rows tall via sel_pad).
-      local base = (i - self.top) * 3
-      for r = base, base + 2 do
+      local row_height = self.row_height or 3
+      local base = (i - self.top) * row_height
+      for r = base, base + row_height - 1 do
         pcall(api.nvim_buf_set_extmark, self.list_buf, self.mark_ns, r, 0, {
           virt_text     = { { glyph, "PickerMarkSel" }, { rpad, "PickerListBg" } },
           virt_text_pos = "right_align",
@@ -2533,8 +2546,8 @@ function UI:open()
   self.input_ns = api.nvim_create_namespace("picker_ui_input")
   self.mark_ns  = api.nvim_create_namespace("picker_ui_mark")
 
-  -- ── Pre-fill list buf with empty rows (N*3, iter V — no lead pad) ──
-  local total_rows = self.visible_count * 3
+  -- ── Pre-fill list buf with complete target blocks ──
+  local total_rows = self.visible_count * (self.row_height or 3)
   do
     local empty = {}
     for _ = 1, total_rows do empty[#empty + 1] = "" end
@@ -2697,7 +2710,9 @@ local function keycap(key)
   return tostring(key or ""):gsub("^<", ""):gsub(">$", "")
 end
 
-local function ctrl_suffix(key)
+local function ctrl_suffix(key, hints, explicit)
+  if explicit ~= nil then return tostring(explicit) end
+  if hints and hints.key_style == "literal" then return tostring(key or "") end
   local suffix = tostring(key or ""):match("^<C%-(.+)>$")
   return suffix and suffix:upper() or keycap(key)
 end
@@ -2707,7 +2722,8 @@ end
 -- nominally square Hint into a wide card after padding is added.
 local function hint_geometry(hints)
   local rows, outer_cols = hint_segment_geometry(hints)
-  local body_pad = 1
+  local body_pad = math.max(0,
+    math.floor(tonumber(hints and hints.body_padding) or 1))
   local icon_cols = math.max(3, outer_cols - body_pad * 2)
   outer_cols = icon_cols + body_pad * 2
   return rows, icon_cols, outer_cols, body_pad
@@ -2720,7 +2736,8 @@ local function hint_rail_layout(hints, expanded)
   local suffix_width = 1
   for _, item in ipairs(items) do
     label_width = math.max(label_width, strw(item.label or ""))
-    suffix_width = math.max(suffix_width, strw(ctrl_suffix(item.key)))
+    suffix_width = math.max(suffix_width,
+      strw(ctrl_suffix(item.key, hints, item.suffix)))
   end
   local content_width = expanded and (label_width + 1 + icon_cols) or icon_cols
   local optical_inset = body_pad + math.ceil((icon_cols - suffix_width) / 2)
@@ -2766,7 +2783,8 @@ function UI:_render_hint_header(layout)
   local input_pos = api.nvim_win_get_position(self.input_win)
   api.nvim_win_set_config(self.hint_header_win, {
     relative = "editor", row = input_pos[1],
-    col = math.max(0, input_pos[2] - layout.width - HINT_PICKER_GAP),
+    col = math.max(0,
+      input_pos[2] - layout.width - hint_picker_gap(self._hints_initial)),
     width = layout.width, height = layout.icon_rows, style = "minimal",
     border = "none", focusable = false,
     zindex = (api.nvim_win_get_config(self.input_win).zindex or 50) + 1,
@@ -2776,11 +2794,13 @@ function UI:_render_hint_header(layout)
   api.nvim_buf_set_lines(self.hint_header_buf, 0, -1, false, lines)
   api.nvim_buf_clear_namespace(self.hint_header_buf, self.hint_header_ns, 0, -1)
   local middle = math.floor(layout.icon_rows / 2)
-  local ctrl_col = layout.key_col + math.floor((layout.icon_cols - strw("CTRL")) / 2)
+  local modifier = tostring((self._hints_initial or {}).modifier or "CTRL")
+  local ctrl_col = layout.key_col
+    + math.floor((layout.icon_cols - strw(modifier)) / 2)
   local left = math.max(0, ctrl_col)
-  local right = math.max(0, layout.width - left - strw("CTRL"))
+  local right = math.max(0, layout.width - left - strw(modifier))
   api.nvim_buf_set_extmark(self.hint_header_buf, self.hint_header_ns, middle, 0, {
-    virt_text = { { string.rep(" ", left) .. "CTRL" .. string.rep(" ", right),
+    virt_text = { { string.rep(" ", left) .. modifier .. string.rep(" ", right),
       "PickerHintModifier" } },
     virt_text_pos = "overlay",
   })
@@ -2811,7 +2831,8 @@ function UI:_render_hint_rail(expanded)
   local height = math.max(1, (list_cfg.height or 1) + body_pad * 2)
   api.nvim_win_set_config(self.hint_win, {
     relative = "editor", row = list_pos[1],
-    col = math.max(0, input_pos[2] - width - HINT_PICKER_GAP),
+    col = math.max(0,
+      input_pos[2] - width - hint_picker_gap(self._hints_initial)),
     width = width, height = height, style = "minimal",
     border = "none", focusable = false,
     zindex = (api.nvim_win_get_config(self.input_win).zindex or 50) + 1,
@@ -2832,7 +2853,7 @@ function UI:_render_hint_rail(expanded)
       chunks[#chunks + 1] = { label .. string.rep(" ", label_width - strw(label)) .. " ",
         "PickerHintLabel" }
     end
-    local suffix = ctrl_suffix(item.key)
+    local suffix = ctrl_suffix(item.key, hints, item.suffix)
     local remaining = math.max(0, icon_cols - strw(suffix))
     chunks[#chunks + 1] = { string.rep(" ", math.floor(remaining / 2)) .. suffix
       .. string.rep(" ", math.ceil(remaining / 2)), key_hl }
@@ -2840,7 +2861,7 @@ function UI:_render_hint_rail(expanded)
       virt_text = chunks, virt_text_pos = "overlay",
       virt_text_win_col = label_inset, hl_mode = "combine",
     })
-    if index < #items then
+    if hints.divider ~= false and index < #items then
       local divider_inset = expanded and layout.optical_inset or (body_pad + 1)
       api.nvim_buf_set_extmark(self.hint_buf, self.hint_ns,
         first_row + icon_rows - 1, 0, {
@@ -2856,18 +2877,25 @@ function UI:_render_hint_rail(expanded)
   self:_render_hint_header(hint_rail_layout(hints, false))
 end
 
+local function canonical_hint_state(state)
+  -- Preserve the original public aliases while projecting Router's
+  -- render-neutral hidden/compact/expanded vocabulary internally.
+  return ({ toggle = "compact", extend = "expanded" })[state] or state
+end
+
 function UI:set_hint_state(state)
   local hints = self._hints_initial
   if not hints or hints.placement ~= "left" then return false end
-  if state ~= "hidden" and state ~= "toggle" and state ~= "extend" then return false end
+  state = canonical_hint_state(state)
+  if state ~= "hidden" and state ~= "compact" and state ~= "expanded" then return false end
   if state ~= "hidden" and self.input_win and api.nvim_win_is_valid(self.input_win) then
-    local layout = hint_rail_layout(hints, state == "extend")
+    local layout = hint_rail_layout(hints, state == "expanded")
     local input_col = api.nvim_win_get_position(self.input_win)[2]
-    if input_col - layout.width - HINT_PICKER_GAP < 0 then
+    if input_col - layout.width - hint_picker_gap(hints) < 0 then
       -- A narrow/fullscreen grid has no real side channel. Labels collapse
       -- first; if even the compact Rail cannot fit, keep it fully hidden
       -- rather than clamping it over Query/List.
-      if state == "extend" and self.hint_state == "toggle" then return false end
+      if state == "expanded" and self.hint_state == "compact" then return false end
       self.hint_state = "hidden"
       self.hint_labels_visible = false
       self:_close_hint_body()
@@ -2876,24 +2904,24 @@ function UI:set_hint_state(state)
     end
   end
   self.hint_state = state
-  self.hint_labels_visible = state == "extend"
+  self.hint_labels_visible = state == "expanded"
   if state == "hidden" then
     self:_close_hint_body()
     self:_close_hint_header()
   else
-    self:_render_hint_rail(state == "extend")
+    self:_render_hint_rail(state == "expanded")
   end
   return true
 end
 
 function UI:cycle_hint_state()
-  local next_state = ({ hidden = "toggle", toggle = "extend", extend = "hidden" })
+  local next_state = ({ hidden = "compact", compact = "expanded", expanded = "hidden" })
     [self.hint_state or "hidden"] or "hidden"
   return self:set_hint_state(next_state)
 end
 
 -- Compatibility name retained for Router configs that already bind this
--- action. Its behavior is now the complete hidden -> toggle -> extend cycle.
+-- action. Its behavior is the complete hidden -> compact -> expanded cycle.
 function UI:toggle_hint_labels()
   return self:cycle_hint_state()
 end
@@ -2906,14 +2934,14 @@ function UI:update_hints(hints)
   local state = self.hint_state or "hidden"
   self._hints_initial = vim.deepcopy(hints)
   if hints.placement == "left" then
-    if state == "toggle" or state == "extend" then
-      self:_render_hint_rail(state == "extend")
+    if state == "compact" or state == "expanded" then
+      self:_render_hint_rail(state == "expanded")
     else
       self:_close_hint_body()
       self:_close_hint_header()
     end
     self.hint_state = state
-    self.hint_labels_visible = state == "extend"
+    self.hint_labels_visible = state == "expanded"
     return true
   end
 
@@ -2923,7 +2951,7 @@ function UI:update_hints(hints)
   self:_close_hint_header()
   self:_open_hint_bar()
   self.hint_state = state
-  self.hint_labels_visible = state == "extend"
+  self.hint_labels_visible = state == "expanded"
   return true
 end
 
@@ -3324,8 +3352,8 @@ function UI:_reflow_chrome()
     self.status_right_win, self.status_right_buf, self.status_right_ns = nil, nil, nil
   end
   if self._status_current then self:set_status(self._status_current) end
-  if self.hint_state == "toggle" or self.hint_state == "extend" then
-    self:_render_hint_rail(self.hint_state == "extend")
+  if self.hint_state == "compact" or self.hint_state == "expanded" then
+    self:_render_hint_rail(self.hint_state == "expanded")
   end
 end
 

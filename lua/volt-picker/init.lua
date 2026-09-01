@@ -12,7 +12,7 @@
 --     opts: cwd, source_root, pattern (grep), title, width, height, live (grep), preview,
 --           preview_pct, timeout,
 --           presentation = { preview_available, preview_visible,
---                            allocation, list_render, focus },
+--                            allocation, list_render, list_density, focus },
 --           presentation_keys = { toggle_preview=lhs, cycle_allocation=lhs,
 --                                 toggle_focus=lhs, focus_preview=lhs, focus_list=lhs }
 --           on_presentation_change = function(flat_presentation_state)

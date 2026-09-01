@@ -149,10 +149,54 @@ require("volt-picker").open("custom", {
     preview_visible = false,
     allocation = "list",
     list_render = "full",
+    list_density = "comfortable",
     focus = "list",
   },
 })
 ```
+
+`list_render` controls how much identity/detail a formatter emits, while
+`list_density` controls the physical target rhythm. `comfortable` uses a
+three-cell selection block suited to command/tool menus; `compact` uses one
+cell per target for tree and Git views. Either value can change with the
+presentation when a Router view switches in place.
+
+### Reusable Hint Rail
+
+`opts.hints` is a renderer-neutral projection for the same three-state Hint
+component used by Router and drawer-style tools. Its semantic owner supplies
+the ordered actions and current state; Volt only renders the rail beside the
+picker. `hidden` allocates no space, `compact` shows square key cells, and
+`expanded` adds labels to the left without moving the key column or picker.
+
+```lua
+require("volt-picker").open("files", {
+  hints = {
+    placement = "left",
+    mode = "hidden",
+    toggle_key = "<C-b>",
+    modifier = "CTRL",
+    states = { "hidden", "compact", "expanded" },
+    gap = 2,
+    icon_rows = 3,
+    cell_aspect = 2,
+    body_padding = 1,
+    divider = true,
+    key_style = "ctrl_suffix",
+    label_align = "left",
+    expand_direction = "left",
+    items = {
+      { key = "<C-b>", suffix = "B", label = "Hints" },
+      { key = "<C-]>", suffix = "]", label = "Actions" },
+      { key = "<C-o>", suffix = "O", label = "Back" },
+    },
+  },
+})
+```
+
+The modifier header remains compact in every visible state. Details such as
+the modifier text, gap, cell geometry, padding, dividers and key rendering are
+configurable, while lifecycle and action dispatch stay outside Volt.
 
 ### Keymaps
 

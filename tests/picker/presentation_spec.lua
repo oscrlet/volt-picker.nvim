@@ -96,6 +96,43 @@ do
   vim.o.columns = saved_columns
 end
 
+-- Target density is a view-level presentation choice. Comfortable Router
+-- bodies keep the existing three-cell target rhythm; tree/git-like views can
+-- opt into a genuine single-cell row without changing their formatter.
+do
+  h = picker.open("custom", {
+    width = 40,
+    height = 20,
+    items = { { text = "Explorer" }, { text = "Git Status" } },
+    preview = false,
+    presentation = {
+      preview_available = false,
+      preview_visible = false,
+      allocation = "list",
+      list_render = "full",
+      list_density = "comfortable",
+      focus = "list",
+    },
+  })
+  assert(h)
+  vim.wait(80)
+  local comfortable_count = h.ui.visible_count
+  local comfortable_lines = api.nvim_buf_get_lines(h.ui.list_buf, 0, -1, false)
+  local input_win, list_win = h.ui.input_win, h.ui.list_win
+  check("comfortable target density renders three-row blocks",
+    #comfortable_lines == comfortable_count * 3)
+  check("target density switches in place", h.set_presentation({
+    list_density = "compact",
+  }) and h.ui.input_win == input_win and h.ui.list_win == list_win)
+  local compact = h.snapshot().presentation
+  local compact_lines = api.nvim_buf_get_lines(h.ui.list_buf, 0, -1, false)
+  check("compact target density round-trips", compact.list_density == "compact")
+  check("compact target density renders one buffer row per visible target",
+    #compact_lines == h.ui.visible_count,
+    ("lines=%d visible=%d"):format(#compact_lines, h.ui.visible_count))
+  close_active()
+end
+
 -- Slice 2: wide layout reflows in place, preserving envelope + selection.
 local old_columns = vim.o.columns
 vim.o.columns = 140
@@ -570,7 +607,7 @@ assert(h.ui:set_hint_state("toggle"))
 check("public update_hints preserves visible state", h.update_hints({
   placement = "left", toggle_key = "<C-b>",
   items = { { key = "<C-n>", label = "Focus" } },
-}) and h.ui.hint_state == "toggle" and h.ui.hint_win
+}) and h.ui.hint_state == "compact" and h.ui.hint_win
   and api.nvim_win_is_valid(h.ui.hint_win))
 local hint_text = ""
 for _, mark in ipairs(api.nvim_buf_get_extmarks(h.ui.hint_buf, h.ui.hint_ns, 0, -1,
