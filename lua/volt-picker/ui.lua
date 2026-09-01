@@ -3603,7 +3603,19 @@ function UI:close()
   self._preview_pending_item = nil
   self._preview_render_pending = false
   self._preview_transition_generation = nil
-  self:_finish_presentation_transition()
+  -- A semantic close is not another presentation change inside the Picker:
+  -- the caller is already complete underneath it.  If an in-place transition
+  -- shield is still active, keep it as ownership while all Picker regions are
+  -- removed, then discard it without an intermediate flush.  Calling
+  -- _finish_presentation_transition() here used to flush the blank shield as
+  -- a standalone frontend frame before closing the regions, which produced a
+  -- conspicuous empty Router window on Neovide exit.
+  self._presentation_transition_generation =
+    (self._presentation_transition_generation or 0) + 1
+  local closing_shield = self._presentation_transition_shield
+  local closing_cursor = self._presentation_transition_cursor
+  self._presentation_transition_shield = nil
+  self._presentation_transition_cursor = nil
   if self._responsive_autocmd then
     pcall(api.nvim_del_autocmd, self._responsive_autocmd)
     self._responsive_autocmd = nil
@@ -3652,6 +3664,12 @@ function UI:close()
   self.win, self.buf = nil, nil
   self.volt_ns, self.sel_ns, self.input_ns, self.mark_ns = nil, nil, nil, nil
   self._preview_last_key = nil
+
+  if closing_shield and api.nvim_win_is_valid(closing_shield) then
+    pcall(api.nvim_win_close, closing_shield, true)
+  end
+  flush_redraw()
+  if closing_cursor ~= nil then vim.o.guicursor = closing_cursor end
 end
 
 -- Exports for tests + config plumbing.
