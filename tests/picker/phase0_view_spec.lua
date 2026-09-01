@@ -38,6 +38,8 @@ check("M.active_view_id is a function",
   type(P.active_view_id) == "function", "got " .. type(P.active_view_id))
 check("M.destroy is a function",
   type(P.destroy) == "function", "got " .. type(P.destroy))
+check("M.is_render_ready is a function",
+  type(P.is_render_ready) == "function", "got " .. type(P.is_render_ready))
 
 -- ─── With no live view, aliases reflect nil ──────────────────────────────
 check("active_view() nil when no session",
@@ -52,6 +54,8 @@ check("active_view() follows M._session reassignment",
   P.active_view() == P._session, "alias did not track _session")
 check("active_view_id() returns the live view's id",
   P.active_view_id() == "stub-1", "got " .. tostring(P.active_view_id()))
+check("render readiness follows the active View UI",
+  P.is_render_ready() == true, "stub View was not ready")
 P._session = nil
 
 -- ─── M.open builds a View with the charter container shape ───────────────

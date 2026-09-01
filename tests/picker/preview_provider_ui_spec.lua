@@ -79,7 +79,11 @@ check("Lines Preview refreshes after an unsaved buffer edit",
 vim.api.nvim_buf_delete(live_buf, { force = true })
 
 ui:set_preview({ file = "/tmp/a.lua", preview = { text = "same payload", ft = "lua" } })
+check("Preview readiness stays false during the debounced first render",
+  ui:is_render_ready() == false, tostring(ui:is_render_ready()))
 vim.wait(80)
+check("Preview readiness commits after the first render",
+  ui:is_render_ready() == true, tostring(ui:is_render_ready()))
 ui:set_preview({ file = "/tmp/b.lua", preview = { text = "same payload", ft = "lua" } })
 vim.wait(80)
 check("Preview chrome refreshes for a different item with the same payload",

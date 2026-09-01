@@ -91,6 +91,21 @@ function M.active_view_id()
   return M._session and M._session.id or nil
 end
 
+-- A renderer-facing lifecycle seam: windows may already exist while the
+-- debounced Preview is still empty. Backend handoffs use this signal to keep
+-- the outgoing generation or a transition shield visible until every region
+-- of the incoming View has committed its first render.
+function M.is_render_ready(session)
+  local view = type(session) == "table" and type(session.ui) == "table"
+      and session or M._session
+  if not view or type(view.ui) ~= "table" then return false end
+  local ui = view.ui
+  if type(ui.is_render_ready) == "function" then
+    return ui:is_render_ready()
+  end
+  return ui._preview_render_pending ~= true
+end
+
 --- True iff a picker session exists AND both its input buffer and input
 --- window are still valid (so the next M.open() can safely update in
 --- place instead of building a new session).

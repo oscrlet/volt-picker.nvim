@@ -778,6 +778,7 @@ function M.new(opts)
     -- preview debounce
     _preview_pending_item = nil,
     _preview_last_key     = nil,
+    _preview_render_pending = false,
 
     -- pattern-change coalesce (fast-typing perf)
     _pending_pattern        = nil,
@@ -802,6 +803,7 @@ end
 
 function UI:_unmount_preview()
   self._preview_pending_item = nil
+  self._preview_render_pending = false
   self._preview_last_key = nil
   if self.preview_win and api.nvim_win_is_valid(self.preview_win) then
     pcall(api.nvim_win_close, self.preview_win, true)
@@ -2269,15 +2271,22 @@ function UI:set_preview(item)
   })
   if item and _preview_key(item, descriptor) == self._preview_last_key then
     self._preview_pending_item = nil
+    self._preview_render_pending = false
     return
   end
   self._preview_pending_item = item
+  self._preview_render_pending = true
   vim.defer_fn(function()
     local pending = self._preview_pending_item
     if pending ~= item then return end
     self._preview_pending_item = nil
     self:_render_preview(item)
+    self._preview_render_pending = false
   end, 30)
+end
+
+function UI:is_render_ready()
+  return self._preview_render_pending ~= true
 end
 
 -- ─── Lifecycle ────────────────────────────────────────────────────────────────
@@ -3447,6 +3456,7 @@ end
 
 function UI:close()
   self._preview_pending_item = nil
+  self._preview_render_pending = false
   if self._responsive_autocmd then
     pcall(api.nvim_del_autocmd, self._responsive_autocmd)
     self._responsive_autocmd = nil
