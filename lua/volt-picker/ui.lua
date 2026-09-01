@@ -785,6 +785,7 @@ function M.new(opts)
     -- grids until geometry, content and focus describe the same generation.
     _presentation_transition_generation = 0,
     _presentation_transition_shield = nil,
+    _presentation_transition_cursor = nil,
     _preview_transition_generation = nil,
 
     -- pattern-change coalesce (fast-typing perf)
@@ -845,6 +846,26 @@ function UI:_begin_presentation_transition()
     end
   end
 
+  -- GUI cursors are composited independently of multigrid z-order. Acquire
+  -- their visual ownership before the shield's first flush, using the exact
+  -- neutral panel colour so no focus cell can pierce the transition surface.
+  if self._presentation_transition_cursor == nil then
+    self._presentation_transition_cursor = vim.o.guicursor
+  end
+  local cursor_bg = resolve_bg("PickerListBg") or resolve_bg("Normal")
+  if cursor_bg then
+    api.nvim_set_hl(0, "VoltPickerTransitionCursor", {
+      fg = cursor_bg,
+      bg = cursor_bg,
+      blend = 100,
+    })
+  else
+    api.nvim_set_hl(0, "VoltPickerTransitionCursor", {
+      link = "PickerListBg",
+    })
+  end
+  vim.o.guicursor = "a:VoltPickerTransitionCursor"
+
   local buf = api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "wipe"
   local ok, shield = pcall(api.nvim_open_win, buf, false, {
@@ -880,12 +901,19 @@ function UI:_finish_presentation_transition(generation)
   local shield = self._presentation_transition_shield
   if not (shield and api.nvim_win_is_valid(shield)) then
     self._presentation_transition_shield = nil
+    if self._presentation_transition_cursor ~= nil then
+      vim.o.guicursor = self._presentation_transition_cursor
+      self._presentation_transition_cursor = nil
+    end
     return
   end
   flush_redraw()
   pcall(api.nvim_win_close, shield, true)
   self._presentation_transition_shield = nil
   flush_redraw()
+  local cursor = self._presentation_transition_cursor
+  self._presentation_transition_cursor = nil
+  if cursor ~= nil then vim.o.guicursor = cursor end
 end
 
 function UI:_presentation_widths()

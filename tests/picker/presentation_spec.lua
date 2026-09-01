@@ -329,6 +329,7 @@ assert(h)
 vim.wait(80)
 check("hidden preview skips renderer", renders == 0, "renders=" .. renders)
 local preview_render_saw_shield = false
+local cursor_before_preview_transition = vim.o.guicursor
 local original_render_preview = h.ui._render_preview
 h.ui._render_preview = function(self, item)
   local shield = self._presentation_transition_shield
@@ -339,12 +340,16 @@ check("showing preview mounts and renders", h.toggle_preview() == true)
 local opening_shield = h.ui._presentation_transition_shield
 check("Preview remains occluded while its debounced content is incomplete",
   opening_shield ~= nil and api.nvim_win_is_valid(opening_shield))
+check("Preview transition owns an invisible GUI cursor",
+  vim.o.guicursor == "a:VoltPickerTransitionCursor", vim.o.guicursor)
 vim.wait(80)
 check("visible preview invokes renderer", renders == 1, "renders=" .. renders)
 check("Preview renderer commits behind the transition shield",
   preview_render_saw_shield)
 check("complete Preview releases its transition shield",
   h.ui._presentation_transition_shield == nil)
+check("complete Preview restores its target cursor policy",
+  vim.o.guicursor == cursor_before_preview_transition, vim.o.guicursor)
 local normal_role = vim.wo[h.ui.preview_win].winhl:match("Normal:([^,]+)")
 check("preview header identifies target", vim.wo[h.ui.preview_win].winbar:find("semantic.lua", 1, true) ~= nil,
   vim.wo[h.ui.preview_win].winbar)

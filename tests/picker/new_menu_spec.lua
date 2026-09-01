@@ -35,6 +35,7 @@ P = reload()
 P.open("custom", { items = { { text = "parent-a" }, { text = "parent-b" } }, _test_no_wait = true })
 local parent = P._session
 local parent_id = P.active_view_id()
+local parent_cursor = vim.o.guicursor
 local transition_begins, transition_finishes = 0, 0
 local original_begin = parent.ui._begin_presentation_transition
 local original_finish = parent.ui._finish_presentation_transition
@@ -82,6 +83,8 @@ check("menu construction is one shielded parent-envelope transaction",
   transition_begins == 1 and transition_finishes == 1
     and parent.ui._presentation_transition_shield == nil,
   vim.inspect({ begins = transition_begins, finishes = transition_finishes }))
+check("complete menu restores the child input cursor policy",
+  vim.o.guicursor == parent_cursor, vim.o.guicursor)
 
 -- ─── it is a REAL matcher-backed picker (not a static overlay) ───────────
 local h = P._menu_handle(mid)
@@ -127,6 +130,8 @@ check("menu confirm restores parent focus before revealing it",
     and vim.api.nvim_get_current_win() == parent.ui.input_win,
   vim.inspect({ begins = transition_begins, finishes = transition_finishes,
     current = vim.api.nvim_get_current_win(), input = parent.ui.input_win }))
+check("menu confirm does not leak the transition cursor",
+  vim.o.guicursor == parent_cursor, vim.o.guicursor)
 
 -- ─── dismiss (abort): on_dismiss("dismissed_overlay"), no choice ─────────
 chosen, dismissed = nil, nil
