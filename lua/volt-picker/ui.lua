@@ -3616,6 +3616,13 @@ function UI:close()
   local closing_cursor = self._presentation_transition_cursor
   self._presentation_transition_shield = nil
   self._presentation_transition_cursor = nil
+  -- Retire the topmost neutral grid first, in the same unflushed transaction
+  -- as the component grids below it. Neovide retains closing multigrids for a
+  -- short compositor turn; closing this one last therefore leaves a large
+  -- empty Picker silhouette after every other region has disappeared.
+  if closing_shield and api.nvim_win_is_valid(closing_shield) then
+    pcall(api.nvim_win_close, closing_shield, true)
+  end
   if self._responsive_autocmd then
     pcall(api.nvim_del_autocmd, self._responsive_autocmd)
     self._responsive_autocmd = nil
@@ -3665,9 +3672,6 @@ function UI:close()
   self.volt_ns, self.sel_ns, self.input_ns, self.mark_ns = nil, nil, nil, nil
   self._preview_last_key = nil
 
-  if closing_shield and api.nvim_win_is_valid(closing_shield) then
-    pcall(api.nvim_win_close, closing_shield, true)
-  end
   flush_redraw()
   if closing_cursor ~= nil then vim.o.guicursor = closing_cursor end
 end
