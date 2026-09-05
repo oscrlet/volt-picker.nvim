@@ -784,7 +784,6 @@ function M.new(opts)
     -- every window mutation, so keep one neutral envelope above the component
     -- grids until geometry, content and focus describe the same generation.
     _presentation_transition_generation = 0,
-    _presentation_transition_shield = nil,
     _presentation_transition_cursor = nil,
     _preview_transition_generation = nil,
 
@@ -811,106 +810,23 @@ end
 function UI:_begin_presentation_transition()
   self._presentation_transition_generation =
     (self._presentation_transition_generation or 0) + 1
-  local generation = self._presentation_transition_generation
-  local existing = self._presentation_transition_shield
-  if existing and api.nvim_win_is_valid(existing) then return generation end
-  if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then
-    return generation
-  end
-
-  local input_cfg = api.nvim_win_get_config(self.input_win)
-  local input_top = math.max(0,
-    math.floor(tonumber(input_cfg.row) or 0) - 1)
-  local top = input_top
-  local status = self.status_left_win
-  if status and api.nvim_win_is_valid(status) then
-    local status_cfg = api.nvim_win_get_config(status)
-    top = math.min(top, math.max(0,
-      math.floor(tonumber(status_cfg.row) or top)))
-  end
-  local left = math.max(0, math.floor(tonumber(input_cfg.col) or 0))
-  local width = math.min(self.total_width,
-    math.max(vim.o.columns - left, 1))
-  local height = math.min(self.height + input_top - top,
-    math.max(vim.o.lines - top - 1, 1))
-
-  local zindex = tonumber(input_cfg.zindex) or self.zindex or 50
-  for _, key in ipairs({
-    "input_win", "list_win", "preview_win", "status_left_win",
-    "status_right_win", "hint_win", "hint_header_win",
-  }) do
-    local win = self[key]
-    if win and api.nvim_win_is_valid(win) then
-      zindex = math.max(zindex,
-        tonumber(api.nvim_win_get_config(win).zindex) or 0)
-    end
-  end
-
-  -- GUI cursors are composited independently of multigrid z-order. Acquire
-  -- their visual ownership before the shield's first flush, using the exact
-  -- neutral panel colour so no focus cell can pierce the transition surface.
+  -- In-place reflow retains the live regions. A blank full-envelope shield
+  -- becomes a visible flash at every explicit redraw / preview debounce.
+  -- Only lease the independently composited cursor while geometry changes.
   if self._presentation_transition_cursor == nil then
     self._presentation_transition_cursor = vim.o.guicursor
   end
-  local cursor_bg = resolve_bg("PickerListBg") or resolve_bg("Normal")
-  if cursor_bg then
-    api.nvim_set_hl(0, "VoltPickerTransitionCursor", {
-      fg = cursor_bg,
-      bg = cursor_bg,
-      blend = 100,
-    })
-  else
-    api.nvim_set_hl(0, "VoltPickerTransitionCursor", {
-      link = "PickerListBg",
-    })
-  end
-  vim.o.guicursor = "a:VoltPickerTransitionCursor"
-
-  local buf = api.nvim_create_buf(false, true)
-  vim.bo[buf].bufhidden = "wipe"
-  local ok, shield = pcall(api.nvim_open_win, buf, false, {
-    relative = "editor",
-    row = top,
-    col = left,
-    width = width,
-    height = height,
-    style = "minimal",
-    focusable = false,
-    noautocmd = true,
-    border = "none",
-    -- Leave enough headroom for a complete incoming nested picker to be built
-    -- below the shield even when it occupies the next few semantic planes.
-    zindex = zindex + 32,
+  local bg = resolve_bg("PickerListBg") or resolve_bg("Normal")
+  api.nvim_set_hl(0, "VoltPickerTransitionCursor", {
+    fg = bg, bg = bg, blend = 100,
   })
-  if ok then
-    self._presentation_transition_shield = shield
-    vim.wo[shield].winhl =
-      "Normal:PickerListBg,NormalNC:PickerListBg,EndOfBuffer:PickerListBg"
-    pcall(api.nvim_win_set_var, shield,
-      "volt_picker_presentation_transition_shield", true)
-    flush_redraw()
-  elseif api.nvim_buf_is_valid(buf) then
-    pcall(api.nvim_buf_delete, buf, { force = true })
-  end
-  return generation
+  vim.o.guicursor = "a:VoltPickerTransitionCursor"
+  return self._presentation_transition_generation
 end
 
 function UI:_finish_presentation_transition(generation)
   if generation ~= nil
       and generation ~= self._presentation_transition_generation then return end
-  local shield = self._presentation_transition_shield
-  if not (shield and api.nvim_win_is_valid(shield)) then
-    self._presentation_transition_shield = nil
-    if self._presentation_transition_cursor ~= nil then
-      vim.o.guicursor = self._presentation_transition_cursor
-      self._presentation_transition_cursor = nil
-    end
-    return
-  end
-  flush_redraw()
-  pcall(api.nvim_win_close, shield, true)
-  self._presentation_transition_shield = nil
-  flush_redraw()
   local cursor = self._presentation_transition_cursor
   self._presentation_transition_cursor = nil
   if cursor ~= nil then vim.o.guicursor = cursor end
@@ -3607,26 +3523,12 @@ function UI:close()
   self._preview_pending_item = nil
   self._preview_render_pending = false
   self._preview_transition_generation = nil
-  -- A semantic close is not another presentation change inside the Picker:
-  -- the caller is already complete underneath it.  If an in-place transition
-  -- shield is still active, keep it as ownership while all Picker regions are
-  -- removed, then discard it without an intermediate flush.  Calling
-  -- _finish_presentation_transition() here used to flush the blank shield as
-  -- a standalone frontend frame before closing the regions, which produced a
-  -- conspicuous empty Router window on Neovide exit.
+  -- Invalidate pending preview completion before retiring the regions, then
+  -- restore the leased cursor only after the caller is visible again.
   self._presentation_transition_generation =
     (self._presentation_transition_generation or 0) + 1
-  local closing_shield = self._presentation_transition_shield
   local closing_cursor = self._presentation_transition_cursor
-  self._presentation_transition_shield = nil
   self._presentation_transition_cursor = nil
-  -- Retire the topmost neutral grid first, in the same unflushed transaction
-  -- as the component grids below it. Neovide retains closing multigrids for a
-  -- short compositor turn; closing this one last therefore leaves a large
-  -- empty Picker silhouette after every other region has disappeared.
-  if closing_shield and api.nvim_win_is_valid(closing_shield) then
-    pcall(api.nvim_win_close, closing_shield, true)
-  end
   if self._responsive_autocmd then
     pcall(api.nvim_del_autocmd, self._responsive_autocmd)
     self._responsive_autocmd = nil
