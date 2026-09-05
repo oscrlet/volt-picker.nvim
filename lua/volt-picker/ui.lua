@@ -2751,6 +2751,10 @@ function UI:open()
 
   -- ── Input float ──
   self.input_win = api.nvim_open_win(self.input_buf, true, {
+    -- Entering during nvim_open_win can run redraw-triggering WinEnter
+    -- callbacks before Neovim has replaced the inherited caller buffer.
+    -- Publish only the initialized input; presentation focus is applied below.
+    noautocmd = true,
     relative  = "editor",
     row       = input_float_row,
     col       = origin_c,
