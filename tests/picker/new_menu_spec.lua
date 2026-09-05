@@ -79,8 +79,8 @@ check("new_menu returns a synthetic menu id", type(mid) == "string" and mid:matc
 check("parent M._session UNCHANGED (no_publish)", P._session == parent, "M._session clobbered")
 check("active_view_id still the parent", P.active_view_id() == parent_id, "active id changed")
 check("menu reports open", P._menu_is_open(mid) == true, "menu not open")
-check("menu construction is one shielded parent-envelope transaction",
-  transition_begins == 1 and transition_finishes == 1
+check("menu construction preserves the displayed parent without a blank shield",
+  transition_begins == 0 and transition_finishes == 0
     and parent.ui._presentation_transition_shield == nil,
   vim.inspect({ begins = transition_begins, finishes = transition_finishes }))
 check("complete menu restores the child input cursor policy",
@@ -126,7 +126,7 @@ check("confirm wipes every child-menu buffer",
   vim.inspect({ input = menu_input_buf, list = menu_list_buf }))
 check("parent still alive after confirm", P.is_alive() and P._session == parent, "parent lost")
 check("menu confirm restores parent focus before revealing it",
-  transition_begins == 2 and transition_finishes == 2
+  transition_begins == 0 and transition_finishes == 0
     and vim.api.nvim_get_current_win() == parent.ui.input_win,
   vim.inspect({ begins = transition_begins, finishes = transition_finishes,
     current = vim.api.nvim_get_current_win(), input = parent.ui.input_win }))
@@ -148,8 +148,8 @@ check("dismiss reason == dismissed_overlay", dismissed == "dismissed_overlay",
   "got " .. tostring(dismissed))
 check("on_choice NOT fired on dismiss", chosen == nil, "choice fired on dismiss")
 check("parent survives dismiss", P.is_alive() and P._session == parent, "parent lost")
-check("menu dismiss is one shielded parent-focus transaction",
-  transition_begins == 4 and transition_finishes == 4
+check("menu dismiss reveals the parent without a blank shield",
+  transition_begins == 0 and transition_finishes == 0
     and vim.api.nvim_get_current_win() == parent.ui.input_win,
   vim.inspect({ begins = transition_begins, finishes = transition_finishes,
     current = vim.api.nvim_get_current_win(), input = parent.ui.input_win }))
@@ -240,3 +240,4 @@ if ph and ph.teardown then pcall(ph.teardown) end
 vim.o.columns = old_columns
 
 io.write(("%d/%d PASS\n"):format(pass, pass + fail))
+if fail > 0 then vim.cmd("cquit") end

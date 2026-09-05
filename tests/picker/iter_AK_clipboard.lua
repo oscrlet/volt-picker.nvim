@@ -10,6 +10,73 @@ end
 local api = vim.api
 local adapter = require("volt-picker.router_adapter")
 
+local function memory_clipboard()
+  local registers = {
+    ["+"] = { lines = {}, regtype = "v" },
+    ["*"] = { lines = {}, regtype = "v" },
+  }
+  local function copy(register)
+    return function(lines, regtype)
+      registers[register] = {
+        lines = vim.deepcopy(lines),
+        regtype = regtype,
+      }
+    end
+  end
+  local function paste(register)
+    return function()
+      local value = registers[register]
+      return { vim.deepcopy(value.lines), value.regtype }
+    end
+  end
+  return {
+    name = "volt-picker-test-memory",
+    copy = { ["+"] = copy("+"), ["*"] = copy("*") },
+    paste = { ["+"] = paste("+"), ["*"] = paste("*") },
+    cache_enabled = 0,
+  }
+end
+
+local function same_clipboard(left, right)
+  if left == nil or right == nil then return left == right end
+  return vim.deep_equal(left, right)
+end
+
+local function with_isolated_clipboard(body)
+  local saved_clipboard = vim.g.clipboard
+  local saved_buf_set_lines = api.nvim_buf_set_lines
+  vim.g.clipboard = memory_clipboard()
+
+  local ok, result = xpcall(body, debug.traceback)
+
+  -- Finally: the body may itself replace either value before failing.
+  api.nvim_buf_set_lines = saved_buf_set_lines
+  vim.g.clipboard = saved_clipboard
+
+  if not ok then error(result, 0) end
+  return result
+end
+
+-- Exercise the exceptional cleanup path without consuming one of the 12
+-- contract cards below.
+do
+  local saved_clipboard = vim.g.clipboard
+  local saved_buf_set_lines = api.nvim_buf_set_lines
+  local marker = "iter_AK_clipboard simulated failure"
+  local ok, err = pcall(with_isolated_clipboard, function()
+    vim.g.clipboard = memory_clipboard()
+    api.nvim_buf_set_lines = function() end
+    error(marker, 0)
+  end)
+  assert(not ok and tostring(err):find(marker, 1, true),
+    "protected runner swallowed the simulated error")
+  assert(api.nvim_buf_set_lines == saved_buf_set_lines,
+    "protected runner did not restore api.nvim_buf_set_lines")
+  assert(same_clipboard(vim.g.clipboard, saved_clipboard),
+    "protected runner did not restore vim.g.clipboard")
+end
+
+with_isolated_clipboard(function()
 -- Locate router source, accept either install location.
 local router_path
 for _, candidate in ipairs({
@@ -149,4 +216,5 @@ check("adapter.open does NOT auto-close on leaf (close is router's job)",
   "adapter.open unexpectedly tore the session down")
 
 io.write(("\n%d/%d PASS\n"):format(pass, pass + fail))
-if fail > 0 then os.exit(1) end
+if fail > 0 then error("iter AK clipboard assertions failed", 0) end
+end)

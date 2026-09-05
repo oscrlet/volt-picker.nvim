@@ -9,10 +9,35 @@ end
 local api = vim.api
 local picker = require("volt-picker")
 
-local handle = picker.open("files", { cwd = vim.fn.expand("~/.config/nvim"), preview = true })
+local fixtures = {
+  { id = "target",      text = "qqqtarget unique result" },
+  { id = "decoy-alpha", text = "alpha result" },
+  { id = "decoy-beta",  text = "beta result" },
+}
+local expected_initial = { "decoy-alpha", "decoy-beta", "target" }
+
+local handle = picker.open("custom", { items = fixtures, preview = true })
 check("picker.open returns handle", handle ~= nil)
 assert(handle)
 local ui = handle.ui
+
+local function matched_ids()
+  local ids = {}
+  for _, entry in ipairs(ui.matched) do
+    local item = entry.item or entry
+    ids[#ids + 1] = item.id
+  end
+  table.sort(ids)
+  return ids
+end
+
+local function same_ids(actual, expected)
+  if #actual ~= #expected then return false end
+  for i, id in ipairs(expected) do
+    if actual[i] ~= id then return false end
+  end
+  return true
+end
 
 check("ui.input_win valid",  api.nvim_win_is_valid(ui.input_win))
 check("ui.input_buf valid",  api.nvim_buf_is_valid(ui.input_buf))
@@ -21,18 +46,25 @@ check("ui.list_buf valid",   api.nvim_buf_is_valid(ui.list_buf))
 check("ui.preview_win valid", api.nvim_win_is_valid(ui.preview_win))
 check("ui.preview_buf valid", api.nvim_buf_is_valid(ui.preview_buf))
 
--- give async finder some breathing room
-vim.wait(800, function() return #ui.matched > 0 end, 20)
-local initial = #ui.matched
-check("initial matched > 0", initial > 0, ("got %d"):format(initial))
+-- The fixed fixture makes the initial identity set deterministic and complete.
+vim.wait(800, function() return #ui.matched == #fixtures end, 20)
+local initial_ids = matched_ids()
+check("initial matched identities complete",
+  same_ids(initial_ids, expected_initial), table.concat(initial_ids, ","))
 
--- inject pattern, expect matched count to differ
-local lead = string.rep(" ", ui.lead)
-api.nvim_buf_set_lines(ui.input_buf, 0, 1, false, { lead .. ui.prompt .. "init" })
-api.nvim_exec_autocmds("TextChangedI", { buffer = ui.input_buf })
-vim.wait(800, function() return #ui.matched ~= initial end, 20)
-check("pattern injection changes matched count",
-  #ui.matched ~= initial, ("initial=%d now=%d"):format(initial, #ui.matched))
+-- Inject through the public handle seam and assert exact identity, rather than
+-- treating a cardinality change against an external files fixture as proof.
+assert(type(handle._trigger_pattern_change) == "function")
+ui:set_pattern("qqqtarget")
+handle._trigger_pattern_change()
+vim.wait(800, function()
+  local ids = matched_ids()
+  return #ids == 1 and ids[1] == "target"
+end, 20)
+local filtered_ids = matched_ids()
+check("public pattern injection returns only target identity",
+  #filtered_ids == 1 and filtered_ids[1] == "target",
+  table.concat(filtered_ids, ","))
 
 -- ui:move changes selection
 local sel_before = ui:get_selected()

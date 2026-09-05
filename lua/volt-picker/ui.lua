@@ -3125,7 +3125,7 @@ function UI:_open_hint_bar()
   local bottom_cfg = api.nvim_win_get_config(bottom)
   -- Hint is attached to the component's bottom edge. Breadcrumb/status tags
   -- may float with breathing room; action grammar must read as one persistent
-  -- chrome row, matching the Tool Dock adapter.
+  -- chrome row, matching the Tool Drawer adapter.
   local row = bottom_pos[1] + bottom_cfg.height + border_thickness(bottom_cfg.border)
   if hints.placement == "top" then row = math.max(0, input_pos[1] - 2) end
   row = math.min(math.max(0, row), math.max(0, vim.o.lines - 2))

@@ -21,9 +21,8 @@ vim.wait(50)
 local h2 = picker.open("grep", { cwd = vim.fn.expand("~/.config/nvim"), live = true, preview = true })
 assert(h2)
 local ui = h2.ui
-local lead = string.rep(" ", ui.lead)
-api.nvim_buf_set_lines(ui.input_buf, 0, 1, false, { lead .. ui.prompt .. "function" })
-api.nvim_exec_autocmds("TextChangedI", { buffer = ui.input_buf })
+ui:set_pattern("function")
+h2._trigger_pattern_change()
 local got = vim.wait(2500, function() return #ui.matched >= 5 end, 20)
 local matched_function = #ui.matched
 check("live grep 'function' yields ≥ 5 matches", got,
@@ -33,8 +32,8 @@ check("live grep 'function' yields ≥ 5 matches", got,
 -- (Strict == 0 is flaky in headless: 80ms debounce + finder cancel
 -- timing can leave 1 stale match before final on_done lands. We test
 -- the meaningful invariant: pattern change must shrink matched.)
-api.nvim_buf_set_lines(ui.input_buf, 0, 1, false, { lead .. ui.prompt .. "qqqqqqqzzzzz" })
-api.nvim_exec_autocmds("TextChangedI", { buffer = ui.input_buf })
+ui:set_pattern("qqqqqqqzzzzz")
+h2._trigger_pattern_change()
 vim.wait(2500, function() return #ui.matched <= 1 end, 20)
 check("live grep impossible pattern shrinks matched",
   #ui.matched < matched_function,

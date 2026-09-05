@@ -30,9 +30,28 @@ check("truncate_middle handles CJK width budget",
 -- 2) Picker rendering — open + assert no overflow on long paths.
 local api = vim.api
 local picker = require("volt-picker")
-local handle = picker.open("files", { cwd = vim.fn.expand("~/.config/nvim"), preview = false })
+local handle = picker.open("custom", { items = {}, preview = false })
 assert(handle)
 local ui = handle.ui
+
+local function latest_virt_text()
+  local chunks = {}
+  for _, m in ipairs(api.nvim_buf_get_extmarks(
+      ui.list_buf, ui.volt_ns, 0, -1, { details = true })) do
+    for _, vt in ipairs((m[4] or {}).virt_text or {}) do
+      if type(vt) == "table" and vt[1] then
+        chunks[#chunks + 1] = tostring(vt[1])
+      end
+    end
+  end
+  return table.concat(chunks)
+end
+
+local function wait_for_identity(identity)
+  return vim.wait(1000, function()
+    return latest_virt_text():find(identity, 1, true) ~= nil
+  end, 20)
+end
 
 -- Inject a synthetic item with long dir
 local long_dir = string.rep("very_long_segment_name/", 8) .. "deep"
@@ -41,7 +60,7 @@ local synth = {
   score = 1000, positions = {},
 }
 ui:set_matched({ synth })
-vim.wait(120)
+assert(wait_for_identity("file.lua"), "long-path render generation did not settle")
 -- Walk volt virt_text extmarks for the content row, sum displayed widths,
 -- assert ≤ inner_w (pane content budget).
 local function row_virt_width(row)
@@ -85,7 +104,7 @@ local synth_mod = {
   score = 1000, positions = {},
 }
 ui:set_matched({ synth_mod })
-vim.wait(150)
+assert(wait_for_identity("modified.lua"), "modified render generation did not settle")
 -- volt renders via extmark virt_text — scan extmarks for ● glyph + PickerModified hl.
 local found_mod = false
 for _, m in ipairs(api.nvim_buf_get_extmarks(ui.list_buf, ui.volt_ns, 0, -1, { details = true })) do
@@ -106,7 +125,7 @@ local synth_short = {
   score = 1000, positions = {},
 }
 ui:set_matched({ synth_short })
-vim.wait(100)
+assert(wait_for_identity("options.lua"), "short-path render generation did not settle")
 local has_ellipsis = false
 for _, m in ipairs(api.nvim_buf_get_extmarks(ui.list_buf, ui.volt_ns, 0, -1, { details = true })) do
   for _, vt in ipairs((m[4] or {}).virt_text or {}) do

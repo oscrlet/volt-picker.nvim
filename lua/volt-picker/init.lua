@@ -1535,9 +1535,8 @@ end
 function M.new_menu(parent_id, spec)
   spec = spec or {}
   local parent = M._session
-  local parent_transition = parent and parent.ui
-      and type(parent.ui._begin_presentation_transition) == "function"
-      and parent.ui:_begin_presentation_transition() or nil
+  -- The parent remains displayed under this overlay. A presentation shield
+  -- would flush an opaque blank rectangle over it while the child is built.
   local parent_iw = parent and parent.ui and parent.ui.input_win
   local parent_focus = parent and parent.ui and parent.ui.presentation
       and parent.ui.presentation.focus or "list"
@@ -1558,24 +1557,6 @@ function M.new_menu(parent_id, spec)
     else
       pcall(vim.cmd, "stopinsert")
     end
-  end
-  local function finish_parent_transition()
-    if parent and parent.ui
-        and type(parent.ui._finish_presentation_transition) == "function" then
-      parent.ui:_finish_presentation_transition(parent_transition)
-    end
-  end
-  local dismiss_transition
-  local function begin_dismiss_transition()
-    if dismiss_transition ~= nil or not (parent and parent.ui)
-        or type(parent.ui._begin_presentation_transition) ~= "function" then return end
-    dismiss_transition = parent.ui:_begin_presentation_transition()
-  end
-  local function finish_dismiss_transition()
-    if dismiss_transition == nil or not (parent and parent.ui)
-        or type(parent.ui._finish_presentation_transition) ~= "function" then return end
-    parent.ui:_finish_presentation_transition(dismiss_transition)
-    dismiss_transition = nil
   end
   M._view_seq = (M._view_seq or 0) + 1
   local menu_id = "menu:" .. M._view_seq
@@ -1598,17 +1579,14 @@ function M.new_menu(parent_id, spec)
     -- <C-c> (the picker abort key) also dismisses — both route on_close.
     keys = vim.tbl_extend("keep", spec.keys or {}, {
       ["<Esc>"] = function(h)
-        begin_dismiss_transition()
         if h and h.teardown then pcall(h.teardown) end
       end,
     }),
     -- on_confirm receives (item, close_fn=this menu's teardown) via build_session.
     on_confirm = function(item, close_fn)
       chosen = true
-      begin_dismiss_transition()
       if close_fn then pcall(close_fn) end   -- tear down menu → reveal parent first
       restore_parent_focus()
-      finish_dismiss_transition()
       if spec.on_choice then pcall(spec.on_choice, item) end
     end,
     -- Fires on every teardown (confirm OR abort). Only a genuine abort
@@ -1617,7 +1595,6 @@ function M.new_menu(parent_id, spec)
       _menus[menu_id] = nil
       if not chosen then
         restore_parent_focus()
-        finish_dismiss_transition()
         if spec.on_dismiss then
           pcall(spec.on_dismiss, "dismissed_overlay")
         end
@@ -1625,9 +1602,6 @@ function M.new_menu(parent_id, spec)
     end,
   })
   _menus[menu_id] = { handle = handle }
-  -- build_session has now described the complete child picker. Deliver that
-  -- hidden generation, with its Input already focused, before revealing it.
-  finish_parent_transition()
   return menu_id
 end
 
@@ -1652,15 +1626,7 @@ end
 function M._menu_dismiss(id)
   local rec = _menus[id]
   if rec and rec.handle and rec.handle.teardown then
-    local parent = M._session
-    local transition = parent and parent.ui
-        and type(parent.ui._begin_presentation_transition) == "function"
-        and parent.ui:_begin_presentation_transition() or nil
     pcall(rec.handle.teardown)
-    if parent and parent.ui
-        and type(parent.ui._finish_presentation_transition) == "function" then
-      parent.ui:_finish_presentation_transition(transition)
-    end
   end
 end
 

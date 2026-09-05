@@ -13,8 +13,15 @@ end
 local api = vim.api
 local picker = require("volt-picker")
 
-local handle = picker.open("files", {
-  cwd = vim.fn.expand("~/.config/nvim"),
+local fixtures = {
+  { id = "init-alpha", text = "init alpha", expected_init = true },
+  { id = "init-beta",  text = "init beta",  expected_init = true },
+  { id = "decoy-gamma", text = "gamma only" },
+  { id = "decoy-delta", text = "delta only" },
+}
+
+local handle = picker.open("custom", {
+  items = fixtures,
   preview = true,
 })
 check("picker.open returns handle", handle ~= nil)
@@ -42,24 +49,68 @@ for _, g in ipairs({ "PickerInputBg", "PickerListBg", "PickerPreviewBg" }) do
   check("HL group defined: " .. g, vim.fn.hlexists(g) == 1)
 end
 
--- matcher integration: TextChangedI fires pattern handler → matched changes
+local function identity_set()
+  local set, ids = {}, {}
+  for _, entry in ipairs(ui.matched) do
+    local item = entry.item or entry
+    set[item.id] = true
+    ids[#ids + 1] = item.id
+  end
+  table.sort(ids)
+  return set, table.concat(ids, "\0"), #ids
+end
+
+local function same_set(actual, expected)
+  for id in pairs(actual) do if not expected[id] then return false end end
+  for id in pairs(expected) do if not actual[id] then return false end end
+  return true
+end
+
+-- Settle the public result identities before deriving the expected subset.
+local stable_key, stable_polls = nil, 0
+local initial_ready = vim.wait(1000, function()
+  local _, key, count = identity_set()
+  if count == 0 then stable_key, stable_polls = nil, 0; return false end
+  if key == stable_key then stable_polls = stable_polls + 1
+  else stable_key, stable_polls = key, 1 end
+  return stable_polls >= 2
+end, 20)
+assert(initial_ready, "initial matched identities did not settle")
+local initial_ids = identity_set()
+local expected_ids = {}
+for _, entry in ipairs(ui.matched) do
+  local item = entry.item or entry
+  if item.expected_init then expected_ids[item.id] = true end
+end
+
+-- Matcher integration through the public pattern seam.
 local pattern_callback_count = 0
+local callback_pattern
 local original = ui._on_pattern_change
 ui:on_pattern_change(function(pat)
   pattern_callback_count = pattern_callback_count + 1
+  callback_pattern = pat
   if original then pcall(original, pat) end
 end)
 
-local initial_count = #ui.matched
-local lead_str = string.rep(" ", ui.lead)
-api.nvim_buf_set_lines(ui.input_buf, 0, 1, false, { lead_str .. ui.prompt .. "init" })
-api.nvim_exec_autocmds("TextChangedI", { buffer = ui.input_buf })
-vim.wait(500, function() return pattern_callback_count > 0 end, 10)
-check("TextChangedI fires pattern handler", pattern_callback_count > 0)
-vim.wait(800, function() return #ui.matched ~= initial_count end, 20)
-check("matched count changes after pattern injection",
-  #ui.matched ~= initial_count,
-  ("initial=%d after=%d"):format(initial_count, #ui.matched))
+ui:set_pattern("init")
+handle._trigger_pattern_change()
+local filtered_ready = vim.wait(1000, function()
+  local actual, _, count = identity_set()
+  return count > 0 and same_set(actual, expected_ids)
+end, 20)
+local filtered_ids, _, filtered_count = identity_set()
+check("public pattern callback fires exactly once with 'init'",
+  pattern_callback_count == 1 and callback_pattern == "init",
+  ("count=%d pattern=%s"):format(pattern_callback_count, tostring(callback_pattern)))
+check("ui.pattern == 'init'", ui.pattern == "init", tostring(ui.pattern))
+check("filtered identities equal expected strict subset",
+  filtered_ready
+    and filtered_count > 0
+    and filtered_count < vim.tbl_count(initial_ids)
+    and same_set(filtered_ids, expected_ids),
+  ("initial=%d filtered=%d expected=%d"):format(
+    vim.tbl_count(initial_ids), filtered_count, vim.tbl_count(expected_ids)))
 
 if #ui.matched >= 2 then
   local function sel_row()

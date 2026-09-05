@@ -28,14 +28,13 @@ for _, g in ipairs({ "PickerInputBg", "PickerListBg", "PickerPreviewBg",
   check("HL group defined: " .. g, vim.fn.hlexists(g) == 1)
 end
 
--- TextChangedI updates pattern + triggers callback
+-- Public pattern seam updates pattern + triggers matcher callback.
 vim.wait(600, function() return #ui.matched > 0 end, 20)
 local initial = #ui.matched
-local lead = string.rep(" ", ui.lead)
-api.nvim_buf_set_lines(ui.input_buf, 0, 1, false, { lead .. ui.prompt .. "init" })
-api.nvim_exec_autocmds("TextChangedI", { buffer = ui.input_buf })
+ui:set_pattern("init")
+handle._trigger_pattern_change()
 vim.wait(800, function() return #ui.matched ~= initial end, 20)
-check("TextChangedI → matcher fires → matched changes",
+check("public pattern injection → matcher fires → matched changes",
   #ui.matched ~= initial, ("init=%d now=%d"):format(initial, #ui.matched))
 
 -- selected row has line_hl_group=PickerSelBg in sel_ns

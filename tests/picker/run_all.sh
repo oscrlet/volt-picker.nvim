@@ -39,9 +39,13 @@ for f in "${iters[@]}"; do
   out=$(nvim --headless -i NONE -u tests/minimal_init.lua -c "set noswapfile" \
     -c "lua dofile('$PWD/$path')" -c "qa!" 2>&1)
   rc=$?
-  last=$(echo "$out" | grep -E "[0-9]+/[0-9]+ PASS" | tail -1)
-  n=$(echo "$last" | awk '{print $1}' | cut -d/ -f1)
-  m=$(echo "$last" | awk '{print $1}' | cut -d/ -f2)
+  last=$(printf '%s\n' "$out" | grep -Eo '[0-9]+/[0-9]+ PASS' | tail -1)
+  n=""
+  m=""
+  if [[ "$last" =~ ^([0-9]+)/([0-9]+)\ PASS$ ]]; then
+    n="${BASH_REMATCH[1]}"
+    m="${BASH_REMATCH[2]}"
+  fi
   if [ $rc -eq 0 ] && [ -n "$n" ] && [ "$n" = "$m" ]; then
     printf "iter%-3s %s\n" "$f" "$last"
     total_pass=$((total_pass + n))

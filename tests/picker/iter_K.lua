@@ -62,15 +62,15 @@ check("input buf is 1 line",
 check("list buf has visible_count*3 lines",
   api.nvim_buf_line_count(ui.list_buf) == ui.visible_count * 3)
 
-local lead_str = string.rep(" ", ui.lead)
+local input_lead_str = string.rep(" ", ui.input_lead)
 local row1 = api.nvim_buf_get_lines(ui.input_buf, 0, 1, false)[1] or ""
 check("input buf row 0 = `<lead><prompt>`",
-  row1 == lead_str .. ui.prompt)
+  row1 == input_lead_str .. ui.prompt)
 
 ui:set_pattern("foo")
 local row1_after = api.nvim_buf_get_lines(ui.input_buf, 0, 1, false)[1] or ""
 check("input buf row 0 ends with 'foo' after set_pattern",
-  row1_after == lead_str .. ui.prompt .. "foo")
+  row1_after == input_lead_str .. ui.prompt .. "foo")
 check("ui.pattern == 'foo'", ui.pattern == "foo")
 
 local cur = api.nvim_win_get_cursor(ui.input_win)
@@ -85,16 +85,41 @@ check("volt emits visible_count*3 marks on list buf",
 
 -- iter AA: full-block sel — 3 line_hl_group=PickerSelBg extmarks across
 -- the 3-row item (pad/content/pad), base row = (cursor - top) * 3.
-local sel_marks = api.nvim_buf_get_extmarks(ui.list_buf, ui.sel_ns, 0, -1, { details = true })
-local sel_rows = {}
-for _, m in ipairs(sel_marks) do
-  if m[4] and m[4].line_hl_group == "PickerSelBg" then sel_rows[#sel_rows + 1] = m[2] end
+local function selected_rows()
+  local rows = {}
+  local marks = api.nvim_buf_get_extmarks(ui.list_buf, ui.sel_ns, 0, -1, { details = true })
+  for _, m in ipairs(marks) do
+    if m[4] and m[4].line_hl_group == "PickerSelBg" then rows[#rows + 1] = m[2] end
+  end
+  table.sort(rows)
+  return rows
 end
-table.sort(sel_rows)
+
+vim.wait(1000, function()
+  return #ui.matched > 0 and #selected_rows() > 0
+end, 20)
+local sel_rows = selected_rows()
 local base = (ui.cursor - ui.top) * 3
 check("sel block at rel*3 .. rel*3+2 (full-block)",
   #sel_rows == 3 and sel_rows[1] == base and sel_rows[3] == base + 2,
   ("rows=%s expected_base=%d"):format(table.concat(sel_rows, ","), base))
+
+ui:move(1)
+vim.wait(1000, function()
+  local rows = selected_rows()
+  local moved_base = (ui.cursor - ui.top) * 3
+  return moved_base ~= base
+    and #rows == 3 and rows[1] == moved_base and rows[3] == moved_base + 2
+end, 20)
+local moved_rows = selected_rows()
+local moved_base = (ui.cursor - ui.top) * 3
+check("sel block moves by one full 3-row item",
+  moved_base ~= base
+    and #moved_rows == 3
+    and moved_rows[1] == moved_base
+    and moved_rows[3] == moved_base + 2,
+  ("rows=%s base=%d moved_base=%d"):format(
+    table.concat(moved_rows, ","), base, moved_base))
 
 local input_marks = api.nvim_buf_get_extmarks(ui.input_buf, ui.input_ns, { 0, 0 }, { 0, -1 }, { details = true })
 local got_prompt_hl = false
