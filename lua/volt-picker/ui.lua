@@ -152,9 +152,10 @@ local function setup_highlights()
   -- Lookup chain per pane: SnacksPicker* → base46 token → Normal/NormalFloat.
   -- Iter S adds the base46 middle fallback so NvChad users get 3-tier
   -- differentiation automatically even without explicit SnacksPicker* setup.
-  local base46_ok, base46 = pcall(require, "base46")
+  -- Compatibility with an already-active theme must not load a distribution.
+  local base46 = package.loaded.base46
   local pal, base16
-  if base46_ok and base46.get_theme_tb then
+  if type(base46) == 'table' and base46.get_theme_tb then
     local pal_ok, p = pcall(base46.get_theme_tb, "base_30")
     if pal_ok then pal = p end
     local base16_ok, p16 = pcall(base46.get_theme_tb, "base_16")

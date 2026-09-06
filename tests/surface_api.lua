@@ -1,0 +1,13 @@
+vim.opt.runtimepath:prepend(vim.fn.getcwd())
+local lazy=vim.fn.stdpath('data')..'/lazy/'
+vim.opt.runtimepath:append(lazy..'volt')
+vim.opt.runtimepath:append(lazy..'snacks.nvim')
+local picker=require('volt-picker')
+local handle=picker.open('custom',{items={{text='One'}},preview=false})
+local info=picker.surface_info(handle)
+assert(info and info.envelope.width>0)
+assert(picker.raise_surface(handle,200))
+assert(picker.surface_info(handle).zindex>=200)
+picker.destroy(picker.active_view(),'test')
+assert(picker.surface_info(handle)==nil)
+print('Volt public surface capability: ok')

@@ -91,6 +91,20 @@ function M.active_view_id()
   return M._session and M._session.id or nil
 end
 
+local function surface_view(handle)
+  if handle==nil then return M._session end
+  if type(handle)=='table' and type(handle.ui)=='table' then return handle end
+  if type(handle)=='table' and M._session and handle.id==M._session.id then return M._session end
+end
+
+function M.surface_info(handle)
+  return require('volt-picker.surface').info(surface_view(handle))
+end
+
+function M.raise_surface(handle,floor)
+  return require('volt-picker.surface').raise(surface_view(handle),floor)
+end
+
 -- A renderer-facing lifecycle seam: windows may already exist while the
 -- debounced Preview is still empty. Backend handoffs use this signal to keep
 -- the outgoing generation or a transition shield visible until every region
