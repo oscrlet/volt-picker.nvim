@@ -21,7 +21,6 @@ local api = vim.api
 
 local Finders = require("volt-picker.finders")
 local Matcher = require("volt-picker.matcher")
-local UI = require("volt-picker.ui")
 local Snacks = require("volt-picker.adapters.snacks")
 
 local M = {}
@@ -537,7 +536,9 @@ local function build_session(source, opts)
   -- preview_src and preview_fn stayed nil — the build-time twin-pit.
   local build_preview_fn, build_preview_src = resolve_preview(opts)
 
-  local ui = UI.new({
+  -- Configuration can run before the host theme. Load the renderer only when
+  -- presenting a view, so derived border colors see the settled palette.
+  local ui = require("volt-picker.ui").new({
     width       = opts.width,
     height      = opts.height,
     zindex      = opts.zindex,
@@ -1463,8 +1464,9 @@ function M.new_subpicker(parent_id, overlay_spec)
   setmap("<CR>", choose)
   setmap("<Esc>", dismiss)
   setmap("q", dismiss)
-  setmap("j", function() move(1) end)
-  setmap("k", function() move(-1) end)
+  local nav = require('volt-picker.config').get().navigation
+  setmap(nav.down, function() move(1) end)
+  setmap(nav.up, function() move(-1) end)
   setmap("<Down>", function() move(1) end)
   setmap("<Up>", function() move(-1) end)
   setmap("<C-n>", function() move(1) end)

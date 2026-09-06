@@ -870,11 +870,26 @@ function UI:toggle_preview_focus()
   return self:focus_preview()
 end
 
+function UI:scroll_preview_viewport(delta)
+  if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then return false end
+  api.nvim_win_call(self.preview_win, function()
+    vim.cmd('normal! ' .. tostring(math.abs(delta)) .. vim.keycode(delta > 0 and '<C-e>' or '<C-y>'))
+  end)
+  return true
+end
+
 function UI:_install_preview_buffer_keymaps()
   if not (self.preview_buf and api.nvim_buf_is_valid(self.preview_buf)) then return end
   local opts = { buffer = self.preview_buf, nowait = true, silent = true }
-  vim.keymap.set("n", "j", function() self:scroll_preview(1) end, opts)
-  vim.keymap.set("n", "k", function() self:scroll_preview(-1) end, opts)
+  local nav = require('volt-picker.config').get().navigation
+  vim.keymap.set("n", nav.down, function() self:scroll_preview(1) end, opts)
+  vim.keymap.set("n", nav.up, function() self:scroll_preview(-1) end, opts)
+  vim.keymap.set("n", nav.left, '<Left>', opts)
+  vim.keymap.set("n", nav.right, '<Right>', opts)
+  if nav.scroll_up then
+    vim.keymap.set('n', nav.scroll_up, function() self:scroll_preview_viewport(-1) end, opts)
+    vim.keymap.set('n', nav.scroll_down, function() self:scroll_preview_viewport(1) end, opts)
+  end
   vim.keymap.set("n", "<PageDown>", function() self:scroll_preview(
     math.max(1, api.nvim_win_get_height(self.preview_win) - 2)) end, opts)
   vim.keymap.set("n", "<PageUp>", function() self:scroll_preview(
@@ -2370,8 +2385,19 @@ function UI:_install_keymaps()
 
   map({ "i", "n" }, "<Down>",  function() self:move(1) end)
   map({ "i", "n" }, "<Up>",    function() self:move(-1) end)
-  map({ "i", "n" }, "<C-j>",   function() self:move(1) end)
-  map({ "i", "n" }, "<C-k>",   function() self:move(-1) end)
+  local nav = require('volt-picker.config').get().navigation
+  map({ "i", "n" }, nav.control_down, function() self:move(1) end)
+  map({ "i", "n" }, nav.control_up, function() self:move(-1) end)
+  map({ "i", "n" }, '<C-Up>', function() self:move(-1) end)
+  map({ "i", "n" }, '<C-Down>', function() self:move(1) end)
+  if nav.control_left then
+    map({ 'i', 'n' }, nav.control_left, '<Left>')
+    map({ 'i', 'n' }, nav.control_right, '<Right>')
+  end
+  if nav.scroll_up then
+    map({ 'i', 'n' }, nav.scroll_up, function() self:scroll_preview_viewport(-1) end)
+    map({ 'i', 'n' }, nav.scroll_down, function() self:scroll_preview_viewport(1) end)
+  end
 
   -- iter P3/Task 2: multi-select toggle + move (<Tab> down, <S-Tab> up).
   map({ "i", "n" }, "<Tab>",   function() self:toggle_mark(); self:move(1) end)
@@ -2379,8 +2405,11 @@ function UI:_install_keymaps()
   map({ "i", "n" }, "<C-d>",   function() self:scroll(self.visible_count) end)
   map({ "i", "n" }, "<C-u>",   function() self:scroll(-self.visible_count) end)
 
-  map("n", "j", function() self:move(1) end)
-  map("n", "k", function() self:move(-1) end)
+  map("n", nav.down, function() self:move(1) end)
+  map("n", nav.up, function() self:move(-1) end)
+  map('n', nav.left, '<Left>')
+  map('n', nav.right, '<Right>')
+  map('n', nav.insert, 'i')
 
   map({ "i", "n" }, "<CR>", function()
     local item = self:get_selected()
@@ -2434,6 +2463,9 @@ function UI:update_keymaps(keys)
     end
   end
   self._installed_keys = {}
+  -- Node-local tree directions may shadow base query movements. Restore the
+  -- configured base maps before installing the next node's actions.
+  self:_install_keymaps()
   for k, spec in pairs(keys or {}) do
     local fn = (type(spec) == "function") and spec
             or (type(spec) == "table" and type(spec[1]) == "function" and spec[1])

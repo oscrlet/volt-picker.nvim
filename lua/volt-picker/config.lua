@@ -13,6 +13,10 @@
 local M = {}
 
 M.defaults = {
+  navigation = {
+    up = 'k', down = 'j', left = 'h', right = 'l', insert = 'i',
+    control_up = '<C-k>', control_down = '<C-j>',
+  },
   layout = {
     width        = nil,         -- nil → max(120, columns*0.8) capped
     height       = nil,         -- nil → max(20, usable_lines*0.8) snapped
@@ -48,8 +52,8 @@ M.options = vim.deepcopy(M.defaults)
 function M.setup(opts)
   M.options = vim.tbl_deep_extend("force", M.options, opts or {})
   -- Re-apply highlights if the UI module was loaded.
-  local ok, ui = pcall(require, "volt-picker.ui")
-  if ok and ui and ui._reapply_highlights then
+  local ui = package.loaded["volt-picker.ui"]
+  if type(ui) == "table" and ui._reapply_highlights then
     pcall(ui._reapply_highlights)
   end
 end

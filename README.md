@@ -6,6 +6,15 @@ supply the data and a little config; it owns the layout, windows, and colors.
 
 > The module is `volt-picker`: `require("volt-picker")`.
 
+Keyboard directions are configurable through `setup({ navigation = { ... } })`.
+Fields: `up`, `down`, `left`, `right`, `insert`, `control_up`, `control_down`,
+optional `control_left`, `control_right`, `scroll_up`, `scroll_down`.
+The policy covers lists, focused previews and submenus. Modified scroll keys
+scroll the preview viewport one line, not its selection. Defaults remain vi;
+for ijkl use `up='i', left='j', down='k', right='l', insert='h'` and matching
+Ctrl/Alt keys. Tab retains multi-selection; Ctrl-Up/Down remain navigation
+fallbacks for terminals that cannot distinguish Ctrl-I from Tab.
+
 ## Preview
 
 ![volt-picker demo](docs/demo.png)
