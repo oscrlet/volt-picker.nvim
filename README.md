@@ -17,7 +17,17 @@ fallbacks for terminals that cannot distinguish Ctrl-I from Tab.
 
 ## Preview
 
-![volt-picker demo](docs/demo.png)
+![Volt Picker custom source, dark](docs/demo-dark.png)
+
+<details>
+<summary>Light theme</summary>
+
+![Volt Picker custom source, light](docs/demo-light.png)
+
+</details>
+
+Actual custom-source captures with Workbench colors supplied by the capture host.
+Workbench is not a runtime dependency. [Capture notes](docs/PREVIEWS.md).
 
 > See [The four windows](#the-four-windows) below for the labeled breakdown.
 
@@ -57,12 +67,17 @@ picker whose **look you fully own**, this is it.
 
 ## Requirements
 
+Neovim 0.11+ is the documented baseline for this coordinated plugin stack.
+
 | Dependency | Purpose |
 |------------|---------|
 | [`nvzone/volt`](https://github.com/nvzone/volt) | UI rendering library (floating windows + extmark rendering — the "volt" in the name comes from here) |
 | [`folke/snacks.nvim`](https://github.com/folke/snacks.nvim) | Fuzzy matcher + fd / rg / git data primitives |
 
 It does **not** depend on router or workspace.
+Base46 and Workbench are optional palette providers, not installation requirements.
+`fd` / `rg` / `git` are needed only by sources that use those programs; custom
+in-memory lists do not need them. See [dependency/license notes](DEPENDENCIES.md).
 
 ### Snacks compatibility boundary
 
@@ -238,4 +253,6 @@ standalone under `tests/minimal_init.lua`.
 
 ## License
 
-See the repository for license details.
+Repository-authored code and documentation are licensed under [MIT](LICENSE).
+See [dependency and license notes](DEPENDENCIES.md). Volt is GPL-3.0 and Snacks
+is Apache-2.0; their licenses are not replaced by this repository's license.
