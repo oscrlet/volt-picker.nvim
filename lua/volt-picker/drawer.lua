@@ -222,7 +222,8 @@ function M.render_list(buf, entries, opts)
       local pad = math.max(0, math.floor((opts.width - vim.fn.strdisplaywidth(icon)) / 2))
       text = string.rep(" ", pad) .. icon
     else
-      text = (index == selected and "▌ " or "  ") .. (icon ~= "" and icon .. "  " or "") .. label
+      local branch = opts.density == "tree" and line(entry.branch) or ""
+      text = (index == selected and "▌ " or "  ") .. branch .. (icon ~= "" and icon .. "  " or "") .. label
     end
     local first = #lines + 1
     if rows == 3 then
