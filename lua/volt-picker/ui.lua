@@ -227,7 +227,9 @@ local function setup_highlights()
 
   -- iter BC: preview target-line band (lsp symbol / grep / diagnostic
   -- match row). Visible cursorline-ish band so the match is locatable.
-  if hl_exists("SnacksPickerPreviewCursorLine") then
+  if hl_exists("Visual") then
+    api.nvim_set_hl(0, "PickerPreviewTarget", { link = "Visual" })
+  elseif hl_exists("SnacksPickerPreviewCursorLine") then
     api.nvim_set_hl(0, "PickerPreviewTarget",
       { link = "SnacksPickerPreviewCursorLine" })
   elseif hl_exists("CursorLine") then
@@ -2020,6 +2022,8 @@ local function _preview_key(item, descriptor)
     elseif descriptor.kind == "file" then
       id = "file:" .. tostring(descriptor.file)
         .. "#search:" .. tostring(descriptor.search or "")
+      local buffer = require("volt-picker.location").buffer(item)
+      if buffer then id = id .. ":tick:" .. vim.api.nvim_buf_get_changedtick(buffer) end
     elseif descriptor.kind == "buffer" then
       local ok, tick = pcall(api.nvim_buf_get_changedtick, descriptor.buf)
       id = "buffer:" .. tostring(descriptor.buf)
@@ -2092,8 +2096,7 @@ function UI:_render_preview(item)
   local is_diff = descriptor and descriptor.kind == "diff"
   -- iter BG: buffer-backed items (lines source, and any item carrying a
   -- live bufnr but no on-disk file) preview by reading the buffer directly.
-  local src_buf = descriptor and descriptor.kind == "buffer" and descriptor.buf
-    or (item and item.buf)
+  local src_buf = item and require("volt-picker.location").buffer(item)
   local has_buf = type(src_buf) == "number" and api.nvim_buf_is_valid(src_buf)
                   and api.nvim_buf_is_loaded(src_buf)
   -- iter BG: router preview fn (dir_peek / node_peek) — directory items
@@ -2197,10 +2200,24 @@ function UI:_render_preview(item)
         end
       end
     end
-  elseif not item.file and has_buf then
+  elseif has_buf then
     -- iter BG: buffer-backed item (lines source). Read straight from the
     -- live buffer and inherit its filetype for syntax highlighting.
-    local ok, buf_lines = pcall(api.nvim_buf_get_lines, src_buf, 0, -1, false)
+    local large = vim.b[src_buf].large_file == true
+      or (item.file and vim.fn.getfsize(item.file) > 1.5 * 1024 * 1024)
+    local target = item.pos and item.pos[1] or 1
+    local first = large and math.max(0, target - 101) or 0
+    local last = large and math.min(vim.api.nvim_buf_line_count(src_buf), target + 100) or -1
+    local ok, buf_lines = pcall(api.nvim_buf_get_lines, src_buf, first, last, false)
+    if ok and large then
+      local excerpt = {}
+      local preserve = vim.bo[src_buf].filetype == "mlir" and type(opt("preview.transform")) == "function"
+      for line_index = 1, first do excerpt[line_index] = "" end
+      for line_index, line in ipairs(buf_lines) do
+        excerpt[first + line_index] = preserve and line or line:sub(1, 4096)
+      end
+      buf_lines = excerpt
+    end
     lines = (ok and type(buf_lines) == "table") and buf_lines or { "[unreadable buffer]" }
     local bft = vim.bo[src_buf] and vim.bo[src_buf].filetype
     if bft and bft ~= "" then ft = bft end
@@ -2232,6 +2249,19 @@ function UI:_render_preview(item)
   -- Resolve it against the rendered file so the tag, not the file header,
   -- lands in the visible target band.
   local target_pos = descriptor and descriptor.pos or item.pos
+  local target_end_pos = item.end_pos
+  local transform = opt("preview.transform")
+  if type(transform) == "function" and type(lines) == "table" and not is_diff and not is_commit then
+    local preview_ft = ft
+    if not preview_ft and item.file then preview_ft = vim.filetype.match({ filename = item.file }) end
+    local transformed = transform({ lines = lines, ft = preview_ft, buf = has_buf and src_buf or nil,
+      pos = target_pos, end_pos = target_end_pos })
+    if transformed then
+      lines = transformed.lines or lines
+      target_pos = transformed.pos or target_pos
+      target_end_pos = transformed.end_pos or target_end_pos
+    end
+  end
   if descriptor and descriptor.search and type(lines) == "table" then
     local pattern = descriptor.search:gsub("^/", "")
     for i, line in ipairs(lines) do
@@ -2295,9 +2325,12 @@ function UI:_render_preview(item)
         local lang_ok, l = pcall(vim.treesitter.language.get_lang, ft)
         if lang_ok and l then lang = l end
       end
-      local ts_ok = lang and pcall(vim.treesitter.start, self.preview_buf, lang) or false
+      local ts_ok = not vim.b[self.preview_buf].mlir_highlight
+        and lang and pcall(vim.treesitter.start, self.preview_buf, lang) or false
       if not ts_ok then
-        pcall(function() vim.bo[self.preview_buf].syntax = ft end)
+        if not vim.b[self.preview_buf].mlir_highlight then
+          pcall(function() vim.bo[self.preview_buf].syntax = ft end)
+        end
       end
     end
   end
@@ -2327,11 +2360,8 @@ function UI:_render_preview(item)
     pcall(api.nvim_win_set_cursor, self.preview_win, { lnum, cnum })
     pcall(api.nvim_win_call, self.preview_win, function() vim.cmd("normal! zz") end)
     -- Band on the target line (0-indexed row = lnum - 1).
-    pcall(api.nvim_buf_set_extmark, self.preview_buf, self._preview_hl_ns,
-      math.max(0, lnum - 1), 0, {
-        line_hl_group = "PickerPreviewTarget",
-        hl_eol = true,
-      })
+    require("volt-picker.location").highlight(
+      self.preview_buf, target_pos, target_end_pos, self._preview_hl_ns)
   end
 end
 

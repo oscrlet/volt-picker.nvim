@@ -29,6 +29,13 @@ fallbacks for terminals that cannot distinguish Ctrl-I from Tab.
 Actual custom-source captures with Workbench colors supplied by the capture host.
 Workbench is not a runtime dependency. [Capture notes](docs/PREVIEWS.md).
 
+Hosts may set `preview.transform` in `setup()` to a function accepting
+`{ lines, ft, buf, pos, end_pos }`. Return `{ lines, pos, end_pos }` to compact
+the displayed content and remap target byte columns, or nil to leave it unchanged.
+This only affects the scratch preview; confirmation uses the original item.
+Loaded MLIR excerpts retain complete lines when this hook is present, so the
+host can hide long dense payloads without losing trailing type information.
+
 > See [The four windows](#the-four-windows) below for the labeled breakdown.
 
 ---

@@ -723,22 +723,8 @@ local function build_session(source, opts)
       teardown()
       return
     end
-    local file = item.file
-    local buf  = item.buf
-    local pos  = item.pos
     teardown()
-    vim.schedule(function()
-      if file then
-        pcall(vim.cmd, "edit " .. vim.fn.fnameescape(file))
-      elseif buf and api.nvim_buf_is_valid(buf) then
-        if api.nvim_get_current_buf() ~= buf then
-          pcall(api.nvim_set_current_buf, buf)
-        end
-      end
-      if pos then
-        pcall(api.nvim_win_set_cursor, 0, { pos[1] or 1, math.max(0, pos[2] or 0) })
-      end
-    end)
+    require("volt-picker.location").jump(item, state.origin_win)
   end
 
   ui:on_select(on_confirm)
