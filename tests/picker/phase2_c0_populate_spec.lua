@@ -46,12 +46,28 @@ if P._session and P._session.teardown then pcall(P._session.teardown) end
 P = reload()
 P.open("files", { dirs = { vim.uv.cwd() } })  -- allow build's stabilization wait
 local vf = P._session
-vim.wait(500, function() return #(vf.ui.matched or {}) > 0 or vf.state.finder_done end)
+-- The matcher can finish a tick after the finder yields its last batch.
+vim.wait(500, function() return #(vf.ui.matched or {}) > 0 end)
 check("build files (async): matched populated",
   #(vf.ui.matched or {}) > 0, "no matches")
 check("build files: windows alive",
   vim.api.nvim_win_is_valid(vf.ui.input_win) and vim.api.nvim_win_is_valid(vf.ui.list_win),
   "windows invalid")
+if P._session and P._session.teardown then pcall(P._session.teardown) end
+
+-- A synchronous Router finder may schedule a refresh as it completes.
+-- Let it run only after the session owns the new UI.
+P = reload()
+local refreshed, published = false, false
+P.open("custom", { finder = function(_, batch, done)
+  batch({ { text = "documents" } })
+  done()
+  vim.schedule(function()
+    published = P._session ~= nil
+    refreshed = true
+  end)
+end })
+check("sync finder: refresh sees the published session", vim.wait(500, function() return refreshed end) and published)
 if P._session and P._session.teardown then pcall(P._session.teardown) end
 
 -- ─── populate_session can flip the active on_pattern_change handler ──────

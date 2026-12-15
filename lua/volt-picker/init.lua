@@ -455,9 +455,12 @@ local function populate_session(view, source, opts)
         if view.on_pattern_change then view.on_pattern_change(ui:get_pattern()) end
       end
     )
-    if not opts._test_no_wait then
+    -- Router also wraps synchronous results in a finder. Do not yield after
+    -- on_done: refresh callbacks could open a second, unowned picker before
+    -- build_session has published this one.
+    if not state.finder_done and not opts._test_no_wait then
       vim.wait(300, function() return #(state.items or {}) > 0 or state.finder_done end)
-      if custom_finder then vim.wait(50) end
+      if custom_finder and not state.finder_done then vim.wait(50) end
     end
   else
     local items = sync_finder({ cwd = opts.cwd, pattern = opts.pattern, timeout = opts.timeout })
