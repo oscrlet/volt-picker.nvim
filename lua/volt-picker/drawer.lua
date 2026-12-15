@@ -236,7 +236,7 @@ function M.render_list(buf, entries, opts)
   local selected = math.max(1, math.min(opts.selected or 1, #entries))
   local top = #entries > 0 and first_visible(entries, selected, opts.top or 1, opts.height, rows) or 1
   local lines, hits, marks = {}, {}, {}
-  local center
+  local center, cursor_col
   for index = top, #entries do
     local entry = entries[index]
     local count, first = rows(index), #lines + 1
@@ -245,7 +245,9 @@ function M.render_list(buf, entries, opts)
     local rail = focused and not opts.rail and "▌" or ""
     if count == 3 then lines[first] = rail end
     local middle = #lines + 1
-    if focused then center = middle end
+    -- Park the terminal cursor on the space after the rail. Neovim uses
+    -- byte offsets here, even though the marker occupies one display cell.
+    if focused then center, cursor_col = middle, #rail end
     local icon = line(entry.icon)
     local label = line(entry.name or entry.label or entry.id)
     local text, prefix
@@ -253,7 +255,7 @@ function M.render_list(buf, entries, opts)
       local pad = math.max(0, math.floor((opts.width - vim.fn.strdisplaywidth(icon)) / 2))
       text = string.rep(" ", pad) .. icon
     else
-      prefix = (focused and "▌ " or "  ") .. line(entry.branch) .. (icon ~= "" and icon .. "  " or "")
+      prefix = (focused and rail or " ") .. " " .. line(entry.branch) .. (icon ~= "" and icon .. "  " or "")
       text = prefix .. label
       local badge = line(entry.badge)
       local room = opts.width - vim.fn.strdisplaywidth(badge) - 2
@@ -288,7 +290,7 @@ function M.render_list(buf, entries, opts)
     end
   end
   for _, mark in ipairs(marks) do highlight(buf, unpack(mark)) end
-  return { top = top, selected = selected, center = center, hits = hits }
+  return { top = top, selected = selected, center = center, cursor_col = cursor_col, hits = hits }
 end
 
 return M
