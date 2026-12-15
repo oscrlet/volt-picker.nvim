@@ -25,7 +25,8 @@ function M.resolve(columns, lines, opts)
   local inset = presentation == "float" and columns < 60 and visibility ~= "hidden" and 1 or 0
   local height = lines - 1
   local chrome_height = math.min(3, height)
-  local scope_height = visibility == "expanded" and math.min(1, height - chrome_height) or 0
+  local scope_height = visibility == "expanded" and opts.scope ~= false
+    and math.min(1, height - chrome_height) or 0
   local body_row = chrome_height + scope_height
   return {
     side = side, presentation = presentation, visibility = visibility,

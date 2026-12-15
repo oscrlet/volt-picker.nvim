@@ -10,6 +10,14 @@ local wide = drawer.arrange(148, 34, both)
 assert(wide.left.col == 0 and wide.right.col == 105)
 assert(wide.left.width == 43 and wide.right.width == 43)
 assert(wide.left.body_row == 4 and wide.left.body_height == 29)
+for _, presentation in ipairs({ "split", "float" }) do
+  local layout = drawer.arrange(148, 34, {
+    left = { visibility = "expanded", presentation = presentation, scope = false },
+    right = both.right,
+  })
+  assert(layout.left.scope_height == 0 and layout.left.body_row == 3 and layout.left.body_height == 30)
+  assert(layout.right.scope_height == 1 and layout.right.body_row == 4 and layout.right.body_height == 29)
+end
 assert(148 - wide.left.reserved - wide.right.reserved == 60)
 local narrow = drawer.arrange(90, 34, both)
 assert(narrow.left.visibility == "rail" and narrow.left.width == 8)
