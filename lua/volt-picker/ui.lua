@@ -1478,11 +1478,7 @@ local function clamp_segs(raw, budget)
       used = used + w
     else
       local room = budget - used
-      if room > 1 then
-        out[#out + 1] = { vim.fn.strcharpart(text, 0, room - 1) .. "…", hl }
-      elseif room == 1 then
-        out[#out + 1] = { "…", hl }
-      end
+      if room > 0 then out[#out + 1] = { truncate_path(text, room, "tail"), hl } end
       break
     end
   end
@@ -3323,7 +3319,7 @@ local function render_pills(
     end
     if icon ~= "" or text ~= "" then
       items[#items + 1] = {
-        icon = icon, text = text, kind = kind, emphasis = p.emphasis,
+        icon = icon, text = text, kind = kind, emphasis = p.emphasis, truncate = p.truncate,
       }
     end
   end
@@ -3365,7 +3361,7 @@ local function render_pills(
     if budget < 2 then
       return 0  -- nothing sensible fits
     end
-    it.text = "…" .. it.text:sub(-budget + 1)
+    it.text = truncate_path(it.text, budget + 1, it.truncate or "head")
     content_w = pill_w(it, 1)
   end
 
@@ -3417,7 +3413,7 @@ end
 --- Render the status bar from `{ left = ..., right = ... }`. Each side
 --- accepts:
 ---   string                              → single pill
----   chip dict { icon, label, value }    → single pill
+---   chip dict { icon, label, value, truncate } → single pill, defaults to head truncation
 ---   array of strings / chip dicts       → multiple pills with gaps
 function UI:set_status(segments)
   segments = segments or {}

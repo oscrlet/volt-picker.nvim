@@ -5,8 +5,8 @@ local namespace = api.nvim_create_namespace("VoltDrawer")
 local function edge_width(columns, preferred)
   if columns < 60 then return math.max(columns - 2, 1) end
   if columns >= 160 then return math.max(42, math.min(math.floor(preferred or 52), 64)) end
-  if columns >= 120 then return 43 end
-  return math.min(38, columns - 6)
+  local maximum = columns >= 120 and 43 or math.min(38, columns - 6)
+  return math.min(maximum, math.max(30, math.floor(preferred or maximum)))
 end
 
 ---Resolve an integer rectangle. A split reserves one extra separator column.
@@ -133,9 +133,10 @@ local function line(value)
   return tostring(value or ""):gsub("[%c]", " ")
 end
 
-local function truncate(text, width)
+local function truncate(text, width, ellipsis)
   if width <= 0 then return "" end
   if vim.fn.strdisplaywidth(text) <= width then return text end
+  if ellipsis then width = width - 1 end
   local low, high = 0, vim.fn.strchars(text, true)
   while low < high do
     local mid = math.ceil((low + high) / 2)
@@ -145,7 +146,7 @@ local function truncate(text, width)
       high = mid - 1
     end
   end
-  return vim.fn.strcharpart(text, 0, low, true)
+  return vim.fn.strcharpart(text, 0, low, true) .. (ellipsis and "…" or "")
 end
 
 local function set_lines(buf, lines)
@@ -155,10 +156,10 @@ local function set_lines(buf, lines)
   api.nvim_buf_clear_namespace(buf, namespace, 0, -1)
 end
 
-local function highlight(buf, row, first, last, group, eol)
-  if not group or not (eol or last > first) then return end
+local function highlight(buf, row, first, last, group)
+  if not group or last <= first then return end
   api.nvim_buf_set_extmark(buf, namespace, row, first, {
-    end_col = last, hl_group = group, hl_eol = eol or false,
+    end_col = last, hl_group = group,
   })
 end
 
@@ -166,6 +167,13 @@ end
 ---The returned regions contain one-indexed display column ranges.
 function M.render_header(buf, width, title, actions, theme)
   theme = theme or {}
+  if title == "" and actions and #actions == 1 then
+    local text = truncate(line(actions[1].text), width)
+    local pad = math.floor((width - vim.fn.strdisplaywidth(text)) / 2)
+    set_lines(buf, { "", string.rep(" ", pad) .. text, "" })
+    highlight(buf, 1, pad, pad + #text, theme.action)
+    return { { id = actions[1].id, first = 1, last = width } }
+  end
   local right = {}
   local reserved = 2
   for _, item in ipairs(actions or {}) do
@@ -202,51 +210,83 @@ function M.render_scope(buf, width, segments, theme)
   highlight(buf, 0, math.min(#prefix, #text), #text, theme.current)
 end
 
----Project complete selection blocks and return row-to-entry hit regions.
----View position uses semantic entry indexes and ordinary integer grid rows.
-function M.render_list(buf, entries, opts)
-  local rows = (opts.density == "tree" or opts.height < 3) and 1 or 3
-  local selected = math.max(1, math.min(opts.selected or 1, #entries))
-  local capacity = math.max(1, math.floor(opts.height / rows))
-  local top = math.max(1, math.min(opts.top or 1, #entries - capacity + 1))
+-- A node takes one row even when its children use three. Walk at most one
+-- viewport back to keep the selected block intact when directories fold.
+local function first_visible(entries, selected, top, height, rows)
+  local function previous(last, first)
+    local remaining = height - rows(last)
+    while last > first and remaining >= rows(last - 1) do
+      last = last - 1
+      remaining = remaining - rows(last)
+    end
+    return last
+  end
   top = math.max(1, math.min(top, selected))
-  top = math.max(top, selected - capacity + 1)
-  local lines, hits, selected_rows = {}, {}, {}
+  if #entries - top < height then top = math.min(top, previous(#entries, 1)) end
+  return previous(selected, top)
+end
+
+---Project complete selection blocks and return row-to-entry hit regions.
+---Badges keep their right edge when the title is truncated.
+function M.render_list(buf, entries, opts)
+  local function rows(index)
+    return (opts.height < 3 or opts.density == "tree" or entries[index].density == "tree") and 1 or 3
+  end
+  local selected = math.max(1, math.min(opts.selected or 1, #entries))
+  local top = #entries > 0 and first_visible(entries, selected, opts.top or 1, opts.height, rows) or 1
+  local lines, hits, marks = {}, {}, {}
   local center
-  for index = top, math.min(#entries, top + capacity - 1) do
+  for index = top, #entries do
     local entry = entries[index]
+    local count, first = rows(index), #lines + 1
+    if #lines + count > opts.height then break end
+    local focused = index == selected
+    local rail = focused and not opts.rail and "▌" or ""
+    if count == 3 then lines[first] = rail end
+    local middle = #lines + 1
+    if focused then center = middle end
     local icon = line(entry.icon)
     local label = line(entry.name or entry.label or entry.id)
-    local text
+    local text, prefix
     if opts.rail then
       local pad = math.max(0, math.floor((opts.width - vim.fn.strdisplaywidth(icon)) / 2))
       text = string.rep(" ", pad) .. icon
     else
-      local branch = opts.density == "tree" and line(entry.branch) or ""
-      text = (index == selected and "▌ " or "  ") .. branch .. (icon ~= "" and icon .. "  " or "") .. label
+      prefix = (focused and "▌ " or "  ") .. line(entry.branch) .. (icon ~= "" and icon .. "  " or "")
+      text = prefix .. label
+      local badge = line(entry.badge)
+      local room = opts.width - vim.fn.strdisplaywidth(badge) - 2
+      if badge ~= "" and room > vim.fn.strdisplaywidth(prefix) + 2 then
+        text = truncate(text, room - 1, true)
+        text = text .. string.rep(" ", room - vim.fn.strdisplaywidth(text))
+        marks[#marks + 1] = { middle - 1, #text, #text + #badge, entry.badge_hl or opts.muted }
+        text = text .. badge
+      end
     end
-    local first = #lines + 1
-    if rows == 3 then
-      lines[#lines + 1] = ""
-      if index == selected then center = #lines + 1 end
-    elseif index == selected then
-      center = first
-    end
-    lines[#lines + 1] = truncate(text, opts.width)
-    if rows == 3 then
+    lines[middle] = truncate(text, opts.rail and opts.width or math.max(1, opts.width - 2), true)
+    if count == 3 then
       local detail = line(entry.detail)
-      lines[#lines + 1] = not opts.rail and detail ~= "" and truncate("    " .. detail, opts.width) or ""
+      local indent = prefix and vim.fn.strdisplaywidth(prefix) - vim.fn.strdisplaywidth(rail) or 0
+      local suffix = prefix and detail ~= "" and (string.rep(" ", indent) .. detail) or ""
+      lines[middle + 1] = truncate(rail .. suffix, math.max(1, opts.width - 2), true)
+      marks[#marks + 1] = { middle, #rail, #lines[middle + 1], opts.muted }
     end
+    if not focused then marks[#marks + 1] = { middle - 1, 0, #lines[middle], entry.highlight } end
     for row = first, #lines do
       hits[row] = index
-      if index == selected then selected_rows[#selected_rows + 1] = row end
+      if rail ~= "" then marks[#marks + 1] = { row - 1, 0, #rail, opts.accent } end
     end
   end
   if #lines == 0 then lines = { truncate("  " .. (opts.empty or "No items"), opts.width) } end
   set_lines(buf, lines)
-  for _, row in ipairs(selected_rows) do
-    highlight(buf, row - 1, 0, #lines[row], opts.highlight, true)
+  for row, index in ipairs(hits) do
+    if index == selected and opts.highlight then
+      api.nvim_buf_set_extmark(buf, namespace, row - 1, 0, {
+        end_row = row, end_col = 0, hl_group = opts.highlight, hl_eol = true,
+      })
+    end
   end
+  for _, mark in ipairs(marks) do highlight(buf, unpack(mark)) end
   return { top = top, selected = selected, center = center, hits = hits }
 end
 

@@ -2108,6 +2108,7 @@ end
 --   opts.prompt       — title
 --   opts.format_item  — item → display string (default tostring)
 --   opts.kind         — hint (unused; accepted for compatibility)
+--   opts.volt         — optional {width, max_items, status} or function(entries) returning it
 --   on_choice(item, idx) — chosen item + 1-based index, or (nil) on cancel.
 --
 -- Install with:  vim.ui.select = require("volt-picker").select
@@ -2156,8 +2157,14 @@ function M.select(items, opts, on_choice)
   -- window). Scheduling lets the parent finish teardown + restore a normal
   -- current window first. The handle is published on M._last_select.
   local function launch()
+    local layout = opts.volt
+    if type(layout) == "function" then layout = layout(entries) end
+    layout = layout or {}
     M._last_select = M.open("custom", {
       title      = opts.prompt and (" " .. vim.trim(opts.prompt) .. " ") or " Select ",
+      width      = layout.width,
+      height     = layout.max_items and 6 + 3 * math.min(#entries, layout.max_items),
+      status     = layout.status,
       items      = entries,
       preview    = false,
       format     = function(e) return { { e.text or "", "PickerFile" } } end,
