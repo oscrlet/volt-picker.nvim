@@ -192,6 +192,11 @@ three-cell selection block suited to command/tool menus; `compact` uses one
 cell per target for tree and Git views. Either value can change with the
 presentation when a Router view switches in place.
 
+The shared `volt-picker.drawer.render_list` accepts an optional `icon_hl`
+per entry and keeps a trailing badge in the narrow rail when
+`entry.rail_badge` is true. For a rendered badge, `badges[row]` describes
+its inclusive, one-based display cell range as `{ first, last }`.
+
 ### Reusable Hint Rail
 
 `opts.hints` is a renderer-neutral projection for the same three-state Hint

@@ -228,14 +228,15 @@ local function first_visible(entries, selected, top, height, rows)
 end
 
 ---Project complete selection blocks and return row-to-entry hit regions.
----Badges keep their right edge when the title is truncated.
+---Badges keep their right edge when the title is truncated. Byte offsets
+---style the buffer, while one-based cell ranges identify clickable badges.
 function M.render_list(buf, entries, opts)
   local function rows(index)
     return (opts.height < 3 or opts.density == "tree" or entries[index].density == "tree") and 1 or 3
   end
   local selected = math.max(1, math.min(opts.selected or 1, #entries))
   local top = #entries > 0 and first_visible(entries, selected, opts.top or 1, opts.height, rows) or 1
-  local lines, hits, marks = {}, {}, {}
+  local lines, hits, marks, badges = {}, {}, {}, {}
   local center, cursor_col
   for index = top, #entries do
     local entry = entries[index]
@@ -250,23 +251,32 @@ function M.render_list(buf, entries, opts)
     if focused then center, cursor_col = middle, #rail end
     local icon = line(entry.icon)
     local label = line(entry.name or entry.label or entry.id)
-    local text, prefix
+    local text, prefix, icon_start
     if opts.rail then
-      local pad = math.max(0, math.floor((opts.width - vim.fn.strdisplaywidth(icon)) / 2))
-      text = string.rep(" ", pad) .. icon
+      icon_start = math.max(0, math.floor((opts.width - vim.fn.strdisplaywidth(icon)) / 2))
+      text = string.rep(" ", icon_start) .. icon
     else
-      prefix = (focused and rail or " ") .. " " .. line(entry.branch) .. (icon ~= "" and icon .. "  " or "")
+      local indent = (focused and rail or " ") .. " " .. line(entry.branch)
+      icon_start = #indent
+      prefix = indent .. (icon ~= "" and icon .. "  " or "")
       text = prefix .. label
-      local badge = line(entry.badge)
-      local room = opts.width - vim.fn.strdisplaywidth(badge) - 2
-      if badge ~= "" and room > vim.fn.strdisplaywidth(prefix) + 2 then
-        text = truncate(text, room - 1, true)
-        text = text .. string.rep(" ", room - vim.fn.strdisplaywidth(text))
-        marks[#marks + 1] = { middle - 1, #text, #text + #badge, entry.badge_hl or opts.muted }
-        text = text .. badge
-      end
     end
-    lines[middle] = truncate(text, opts.rail and opts.width or math.max(1, opts.width - 2), true)
+    local badge = (not opts.rail or entry.rail_badge) and line(entry.badge) or ""
+    local limit = opts.width - (opts.rail and 1 or 2)
+    local room = limit - vim.fn.strdisplaywidth(badge)
+    local show_badge = badge ~= "" and room > vim.fn.strdisplaywidth(prefix or text) + (opts.rail and 0 or 2)
+    text = truncate(text, show_badge and room - 1 or math.max(1, opts.rail and opts.width or limit), true)
+    if not focused then marks[#marks + 1] = { middle - 1, 0, #text, entry.highlight } end
+    if entry.icon_hl and icon ~= "" and text:sub(icon_start + 1, icon_start + #icon) == icon then
+      marks[#marks + 1] = { middle - 1, icon_start, icon_start + #icon, entry.icon_hl }
+    end
+    if show_badge then
+      text = text .. string.rep(" ", room - vim.fn.strdisplaywidth(text))
+      marks[#marks + 1] = { middle - 1, #text, #text + #badge, entry.badge_hl or opts.muted }
+      badges[middle] = { first = room + 1, last = limit }
+      text = text .. badge
+    end
+    lines[middle] = text
     if count == 3 then
       local detail = line(entry.detail)
       local indent = prefix and vim.fn.strdisplaywidth(prefix) - vim.fn.strdisplaywidth(rail) or 0
@@ -274,7 +284,6 @@ function M.render_list(buf, entries, opts)
       lines[middle + 1] = truncate(rail .. suffix, math.max(1, opts.width - 2), true)
       marks[#marks + 1] = { middle, #rail, #lines[middle + 1], opts.muted }
     end
-    if not focused then marks[#marks + 1] = { middle - 1, 0, #lines[middle], entry.highlight } end
     for row = first, #lines do
       hits[row] = index
       if rail ~= "" then marks[#marks + 1] = { row - 1, 0, #rail, opts.accent } end
@@ -290,7 +299,7 @@ function M.render_list(buf, entries, opts)
     end
   end
   for _, mark in ipairs(marks) do highlight(buf, unpack(mark)) end
-  return { top = top, selected = selected, center = center, cursor_col = cursor_col, hits = hits }
+  return { top = top, selected = selected, center = center, cursor_col = cursor_col, hits = hits, badges = badges }
 end
 
 return M

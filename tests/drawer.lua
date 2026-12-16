@@ -45,6 +45,31 @@ local view = drawer.render_list(buf, {
 }, { width = 12, height = 5, selected = 1, highlight = "Visual" })
 assert(view.center == 2 and view.hits[3] == 1 and not view.hits[4])
 assert(api.nvim_buf_line_count(buf) == 3)
+-- Display columns are for mouse hits, byte offsets are for extmarks.
+local entry = { icon = "✦", icon_hl = "Type", name = "需要换行的标题", badge = "?",
+  badge_hl = "WarningMsg", rail_badge = true }
+for _, width in ipairs({ 16, 8 }) do
+  local rail = width == 8
+  local model = drawer.render_list(buf, { entry }, {
+    width = width, height = 3, rail = rail, selected = 1, highlight = "Visual", accent = "Title",
+  })
+  local cell = rail and 7 or 14
+  local text = api.nvim_buf_get_lines(buf, 1, 2, false)[1]
+  assert(vim.fn.strdisplaywidth(text) == cell and model.badges[2].first == cell and model.badges[2].last == cell)
+  assert(not model.badges[1] and not model.badges[3] and model.cursor_col == (rail and 0 or #"▌"))
+  local marks = api.nvim_buf_get_extmarks(buf, api.nvim_get_namespaces().VoltDrawer, 0, -1, { details = true })
+  local icons, badges, rails = 0, 0, 0
+  for _, mark in ipairs(marks) do
+    local style = mark[4].hl_group
+    if style == "Type" or style == "WarningMsg" then
+      assert(mark[2] == 1)
+      local glyph = text:sub(mark[3] + 1, mark[4].end_col)
+      if style == "Type" then assert(glyph == "✦"); icons = icons + 1
+      else assert(glyph == "?"); badges = badges + 1 end
+    elseif style == "Title" then rails = rails + 1 end
+  end
+  assert(icons == 1 and badges == 1 and rails == (rail and 0 or 3))
+end
 local regions = drawer.render_header(buf, 12, "两个字符 long", { { id = "hide", text = ">" } }, {})
 assert(regions[1].last == 10)
 assert(vim.fn.strdisplaywidth(api.nvim_buf_get_lines(buf, 1, 2, false)[1]) <= 12)
