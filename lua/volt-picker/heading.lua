@@ -96,4 +96,17 @@ function M.layout(heading, context, width, rows)
   return output, text ~= ""
 end
 
+function M.render(buf, ns, status, width, rows)
+  local chunks, overflow = M.layout(status.heading, status.context, width, rows)
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  for row, line in ipairs(chunks) do
+    if #line > 0 then
+      vim.api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
+        virt_text = line, virt_text_pos = "overlay", hl_mode = "combine",
+      })
+    end
+  end
+  return overflow
+end
+
 return M

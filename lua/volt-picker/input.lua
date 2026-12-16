@@ -1,0 +1,213 @@
+-- A transient answer editor. Decoration and prompt text never enter the
+-- editable buffer, undo history or callback value.
+local api = vim.api
+local heading = require("volt-picker.heading")
+local ui = require("volt-picker.ui")
+local surface = require("volt-picker.surface")
+local ns = api.nvim_create_namespace("volt_input")
+local M = {}
+
+local function place(pane, row, col, width, height, border)
+  local config = {
+    relative = "editor", row = row, col = col, width = math.max(1, width),
+    height = math.max(1, height), border = border or "none",
+  }
+  if pane.win and api.nvim_win_is_valid(pane.win) then
+    api.nvim_win_set_config(pane.win, config)
+    return
+  end
+  config.style, config.zindex = "minimal", pane.z
+  config.focusable, config.noautocmd = pane.focus == true, not pane.focus
+  pane.win = api.nvim_open_win(pane.buf, pane.focus == true, config)
+  local wo = vim.wo[pane.win]
+  wo.winhl = "Normal:" .. pane.hl .. ",NormalFloat:" .. pane.hl .. ",EndOfBuffer:" .. pane.hl
+    .. ",FloatBorder:PickerInputBorder,FloatFooter:PickerStatusDim"
+  wo.winbar, wo.signcolumn, wo.statuscolumn = "", "no", ""
+  wo.wrap, wo.linebreak, wo.smoothscroll = true, false, true
+  wo.scrolloff, wo.cursorline = 0, false
+end
+
+local function pane(hl, z, focus)
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  return { buf = buf, hl = hl, z = z, focus = focus }
+end
+
+local function close(p)
+  if not p then return end
+  if p.win and api.nvim_win_is_valid(p.win) and api.nvim_win_get_buf(p.win) == p.buf then
+    pcall(api.nvim_win_close, p.win, true)
+  end
+  if api.nvim_buf_is_valid(p.buf) then pcall(api.nvim_buf_delete, p.buf, { force = true }) end
+end
+
+function M.open(opts, callback)
+  opts = opts or {}
+  opts = vim.tbl_extend("keep", opts, { heading = opts.prompt or "", rows = 3 })
+  local multiline = opts.mode == "buffer"
+  local origin = api.nvim_get_current_win()
+  local title = pane("PickerChromeSurface", 75)
+  local frame = pane("PickerInputBg", 76)
+  local editor = pane("PickerInputBg", 77, true)
+  local buf = editor.buf
+  local group = api.nvim_create_augroup("VoltInput" .. buf, {})
+  local border = require("volt-picker.config").get().layout.border
+  local preview, layout, done
+  local function finish(value)
+    if done then return end
+    done = true
+    api.nvim_del_augroup_by_id(group)
+    local current = api.nvim_get_current_win()
+    local owned = current == editor.win or (preview and current == preview.win)
+    if owned then vim.cmd("stopinsert") end
+    close(preview)
+    close(editor)
+    close(frame)
+    close(title)
+    if owned and api.nvim_win_is_valid(origin) then api.nvim_set_current_win(origin) end
+    callback(value)
+  end
+  local function cancel() finish(nil) end
+
+  local function fit()
+    if done or not api.nvim_win_is_valid(editor.win) then return end
+    local cap = math.max(1, math.min(opts.max_lines or 8, layout.available - 4))
+    local rows = api.nvim_win_text_height(editor.win, { max_height = cap + 1 }).all
+    local height = math.max(1, math.min(rows, cap))
+    if api.nvim_win_get_height(editor.win) ~= height then
+      api.nvim_win_set_height(editor.win, height)
+      -- Inserting the last line can scroll the old, smaller viewport.
+      if rows <= cap then
+        api.nvim_win_call(editor.win, function() vim.fn.winrestview({ topline = 1, skipcol = 0 }) end)
+      end
+    end
+    if api.nvim_win_get_height(frame.win) ~= height + 2 then api.nvim_win_set_height(frame.win, height + 2) end
+    api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    if opts.placeholder and api.nvim_buf_line_count(buf) == 1 and api.nvim_buf_get_lines(buf, 0, 1, false)[1] == "" then
+      api.nvim_buf_set_extmark(buf, ns, 0, 0, {
+        virt_text = { { opts.placeholder, "PickerStatusDim" } }, virt_text_pos = "overlay",
+      })
+    end
+  end
+
+  local function reflow()
+    if done then return end
+    layout = ui.input_geometry(opts)
+    local g = layout
+    local body = g.row + g.rows + 1
+    api.nvim_buf_set_lines(title.buf, 0, -1, false, vim.fn["repeat"]({ "" }, g.rows))
+    place(title, g.row, g.col, g.width, g.rows)
+    local overflow = heading.render(title.buf, ns, opts, g.width, g.rows)
+    place(frame, body, g.col, g.width - 2, 3, border)
+    place(editor, body + 2, g.col + 3, g.width - 6, 1)
+    fit()
+    if opts.preview_key then
+      local key = opts.preview_key:gsub("^<[Cc]%-(.)>$", function(k) return "Ctrl-" .. k:upper() end)
+      local footer = overflow and (" " .. key .. "  Question ") or ""
+      api.nvim_win_set_config(frame.win, { footer = footer, footer_pos = "right" })
+    end
+    if preview then
+      place(preview, body, g.col, g.width - 2, g.available - 2, border)
+      vim.wo[preview.win].signcolumn = "yes:1"
+    end
+  end
+
+  local function back()
+    if done or not preview then return end
+    local old = preview
+    preview = nil
+    close(old)
+    if api.nvim_win_is_valid(editor.win) then
+      api.nvim_set_current_win(editor.win)
+      if old.insert then
+        local line = api.nvim_buf_get_lines(buf, old.cursor[1] - 1, old.cursor[1], false)[1]
+        if line then api.nvim_win_set_cursor(editor.win, old.cursor) end
+        surface.enter_input(editor.win, line and old.cursor[2] >= #line)
+      end
+    end
+  end
+
+  local function show_question()
+    preview = pane("PickerPreviewBg", 78, true)
+    preview.cursor = api.nvim_win_get_cursor(editor.win)
+    preview.insert = api.nvim_get_mode().mode:sub(1, 1) == "i"
+    vim.cmd("stopinsert")
+    local lines = vim.split(opts.heading:gsub("\r\n", "\n"), "\n", { plain = true })
+    api.nvim_buf_set_lines(preview.buf, 0, -1, false, lines)
+    vim.bo[preview.buf].modifiable, vim.bo[preview.buf].readonly = false, true
+    local keys = { buffer = preview.buf, silent = true, nowait = true }
+    for _, key in ipairs({ "q", "<Esc>", opts.preview_key }) do vim.keymap.set("n", key, back, keys) end
+    vim.keymap.set("n", "<Down>", "gj", keys)
+    vim.keymap.set("n", "<Up>", "gk", keys)
+    for key, motion in pairs({ ["<PageDown>"] = "gj", ["<PageUp>"] = "gk" }) do
+      vim.keymap.set("n", key, function()
+        vim.cmd("normal! " .. math.max(1, api.nvim_win_get_height(preview.win) - 2) .. motion)
+      end, keys)
+    end
+    reflow()
+  end
+
+  local function value()
+    local text = table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), multiline and "\n" or " ")
+    if opts.required and vim.trim(text) == "" then return nil end
+    return text
+  end
+  local function submit()
+    local text = value()
+    if text then finish(text) end
+  end
+
+  local function open()
+    local bo = vim.bo[buf]
+    bo.buftype, bo.swapfile, bo.undofile, bo.filetype = "acwrite", false, false, "volt-input"
+    api.nvim_buf_set_name(buf, "volt-input://" .. buf)
+    if opts.default then api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(opts.default, "\n", { plain = true })) end
+    bo.modified = false
+    reflow()
+    local keys = { buffer = buf, silent = true, nowait = true }
+    vim.keymap.set({ "n", "i" }, "<C-s>", submit, keys)
+    vim.keymap.set("n", "q", cancel, keys)
+    if multiline then
+      vim.keymap.set("i", "<CR>", "<CR>", keys)
+    else
+      vim.keymap.set({ "n", "i" }, "<CR>", submit, keys)
+      vim.keymap.set({ "n", "i" }, "<Esc>", cancel, keys)
+    end
+    if opts.preview_key then vim.keymap.set({ "n", "i" }, opts.preview_key, show_question, keys) end
+
+    -- Only a deliberate :w / :write confirms an answer. A session save,
+    -- :wall or :update must not submit anything to the caller.
+    local intent
+    api.nvim_create_autocmd("CmdlineLeave", { group = group, pattern = ":", callback = function()
+      if vim.v.event.abort or api.nvim_get_current_buf() ~= buf then return end
+      local command = vim.trim(vim.fn.getcmdline())
+      intent = command == "w" or command == "write"
+      vim.schedule(function() intent = false end)
+    end })
+    api.nvim_create_autocmd("BufWriteCmd", { group = group, buffer = buf, callback = function(event)
+      if event.match ~= api.nvim_buf_get_name(buf) then error("Use :write to confirm this input") end
+      bo.modified = false
+      if intent then
+        intent = false
+        local text = value()
+        if not text then return end
+        vim.schedule(function() if not done and api.nvim_buf_is_valid(buf) then finish(text) end end)
+      end
+    end })
+    api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "TextChangedP" }, { group = group, buffer = buf, callback = fit })
+    api.nvim_create_autocmd("VimResized", { group = group, callback = reflow })
+    api.nvim_create_autocmd("BufWipeout", { group = group, buffer = buf, callback = function() vim.schedule(cancel) end })
+    api.nvim_create_autocmd("WinClosed", { group = group, callback = function(event)
+      local win = tonumber(event.match)
+      if win == editor.win or win == frame.win or win == title.win then vim.schedule(cancel)
+      elseif preview and win == preview.win then vim.schedule(back) end
+    end })
+    api.nvim_win_set_cursor(editor.win, { api.nvim_buf_line_count(buf), 0 })
+    surface.enter_input(editor.win, true)
+  end
+  local ok, err = pcall(open)
+  if not ok then cancel(); error(err) end
+  return cancel
+end
+
+return M

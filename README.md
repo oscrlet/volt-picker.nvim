@@ -192,6 +192,39 @@ with soft wrapping and no file lookup or line numbers. In single-pane mode,
 `presentation.narrow_focus = "preview"` opens the detail first. Esc returns
 to the list. Plain selects retain their compact layout.
 
+### Input
+
+Use `require("volt-picker").input(opts, on_confirm)` for an individual field.
+This leaves the global `vim.ui.input` and its completion behaviour unchanged.
+
+```lua
+local cancel = require("volt-picker").input({
+  mode = "buffer", heading = "Which projects should reopen?",
+  context = "alpha · 1/2", placeholder = "Your answer",
+  width = 104, height = 12, max_lines = 8, preview_key = "<C-p>",
+  required = true,
+}, function(text)
+  if text then print(text) end
+end)
+```
+
+- The default is a single field. Enter or Ctrl-S confirms, Esc cancels.
+  Use `prompt` for a short title and `default` for an initial value.
+- In `mode = "buffer"`, Enter inserts a newline, Esc returns to Normal, and
+  normal-mode q cancels. Ctrl-S in either mode or an explicit `:w` or
+  `:write` confirms the text. Bulk writes do not confirm fields. Empty
+  answers stay editable when `required` is true.
+- The heading, padding and placeholder stay outside the value. The editor
+  wraps and grows up to `max_lines` display rows and the available height.
+  Pass the preceding picker's width and height to preserve its header
+  position. The optional preview key opens the full heading for reading.
+  Esc returns to the same editing position.
+- Calling the returned function cancels that field. The callback receives
+  a string or nil once, after the editor closes. In a sequence of fields,
+  `select` layouts can opt into `confirm_inline` to call the choice callback
+  synchronously on confirm and `continuation` to open the next field
+  immediately after the previous surface closes.
+
 ### Presentation forms
 
 The default `presentation.form = "overlay"` keeps the centered Picker/Preview

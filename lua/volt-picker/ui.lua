@@ -648,12 +648,28 @@ local function picker_height(requested, form, row_height, rows)
   return content + chrome, content
 end
 
-local function picker_origin_row(self)
+local function body_row(height, rows, origin)
   local usable = usable_height()
+  local centered = math.floor((usable - height - rows) / 2) + rows
+  return math.max(0, math.min(origin or centered, usable - height - 1))
+end
+
+local function picker_origin_row(self)
   local rows = self.status_position == "top" and self.status_rows or 0
-  local centered = math.floor((usable - self.height - rows) / 2) + rows
-  local origin = self.origin and self.origin.row or centered
-  return math.max(0, math.min(origin, usable - self.height - 1))
+  return body_row(self.height, rows, self.origin and self.origin.row)
+end
+
+-- A follow-up editor keeps the source overlay's title in place, even when
+-- the number of rows of text in the answer changes.
+function M.input_geometry(opts)
+  local rows = status_rows(opts)
+  local width = math.min(opts.width or 76, screen_width_cap(vim.o.columns))
+  local height = picker_height(opts.height or 12, "overlay", 3, rows)
+  local row = math.max(0, body_row(height, rows) - rows)
+  return {
+    row = row, col = math.floor((vim.o.columns - width) / 2), width = width, rows = rows,
+    available = math.max(1, usable_height() - row - rows - 1),
+  }
 end
 
 function M.new(opts)
@@ -2869,7 +2885,9 @@ function UI:open()
   self:_apply_presentation_focus()
   vim.schedule(function()
     if self.input_win and api.nvim_win_is_valid(self.input_win) then
-      pcall(api.nvim_win_set_cursor, self.input_win, { 1, init_col })
+      -- A synchronous handoff can already have a filter at this point.
+      local line = api.nvim_buf_get_lines(self.input_buf, 0, 1, false)[1]
+      if line and #line <= init_col then pcall(api.nvim_win_set_cursor, self.input_win, { 1, init_col }) end
       -- Preserve restored semantic focus after all open-time scheduled work.
       -- The historical unconditional input focus silently disagreed with
       -- snapshot.presentation.focus="preview".
@@ -3490,17 +3508,8 @@ function UI:set_status(segments)
   if has_heading(self) then
     local buf, ns = self.status_left_buf, self.status_left_ns
     if not (buf and api.nvim_buf_is_valid(buf)) then return end
-    local chunks, overflow = require("volt-picker.heading").layout(
-      segments.heading, segments.context, self.total_width, self.status_rows)
-    self._heading_overflow = overflow
-    api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-    for row, line in ipairs(chunks) do
-      if #line > 0 then
-        api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
-          virt_text = line, virt_text_pos = "overlay", hl_mode = "combine",
-        })
-      end
-    end
+    self._heading_overflow = require("volt-picker.heading").render(
+      buf, ns, segments, self.total_width, self.status_rows)
     return
   end
   local aspect = self._hints_initial and tonumber(self._hints_initial.cell_aspect) or nil

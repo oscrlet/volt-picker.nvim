@@ -702,6 +702,9 @@ local function build_session(source, opts)
     local cur = opts_ref.current
     if cur.on_confirm then
       local cb = cur.on_confirm
+      -- A text editor must receive keys already queued after Enter. Ordinary
+      -- navigation and selection still run outside the key mapping.
+      if cur.confirm_inline then return cb(item, teardown) end
       vim.schedule(function() pcall(cb, item, teardown) end)
       return
     end
@@ -2160,11 +2163,11 @@ function M.select(items, opts, on_choice)
   -- leftover picker window (so a session load lands in the search-box
   -- window). Scheduling lets the parent finish teardown + restore a normal
   -- current window first. The handle is published on M._last_select.
+  local layout = opts.volt
+  if type(layout) == "function" then layout = layout(entries) end
+  layout = layout or {}
   local function launch()
-    local layout = opts.volt
-    if type(layout) == "function" then layout = layout(entries) end
-    layout = layout or {}
-    M._last_select = M.open("custom", {
+    local handle = M.open("custom", {
       title      = opts.prompt and (" " .. vim.trim(opts.prompt) .. " ") or " Select ",
       width      = layout.width,
       height     = layout.height or (layout.max_items and 6 + 3 * math.min(#entries, layout.max_items)),
@@ -2173,6 +2176,7 @@ function M.select(items, opts, on_choice)
       preview    = layout.preview or false,
       presentation = layout.presentation,
       presentation_keys = layout.presentation_keys,
+      confirm_inline = layout.confirm_inline,
       format     = layout.format or function(e) return { { e.text or "", "PickerFile" } } end,
       on_confirm = function(e, close_fn)
         -- iter BL: explicit close (on_confirm no longer auto-tears down).
@@ -2186,8 +2190,20 @@ function M.select(items, opts, on_choice)
         end, 20)
       end,
     })
+    M._last_select = handle
+    if layout.continuation then
+      require("volt-picker.surface").enter_input(handle.ui.input_win, true)
+    end
   end
-  vim.schedule(launch)
+  -- A sequence of fields closes its previous surface before advancing.
+  -- Reserve focus for the next query before more input can hit the source.
+  if layout.continuation then launch() else vim.schedule(launch) end
+end
+
+-- Opt-in editor for a single field or a multi-line answer. Never takes
+-- ownership of vim.ui.input. Returns a function to cancel this input only.
+function M.input(opts, on_confirm)
+  return require("volt-picker.input").open(opts, on_confirm)
 end
 
 -- iter AH: user-facing config entry. Deep-merges into defaults; reapplies

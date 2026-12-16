@@ -46,4 +46,13 @@ function M.info(view)
     width=math.min(width,vim.o.columns),height=math.min(height,math.max(vim.o.lines-top-1,1)),
   } or nil}
 end
+function M.enter_input(win, append)
+  -- Teardown may still be leaving Insert. Run before queued typing, but
+  -- check ownership at execution time in case the request already expired.
+  vim.cmd("stopinsert")
+  local command = ("<Cmd>if win_getid() == %d && bufnr() == %d | startinsert%s | endif<CR>")
+    :format(win, vim.api.nvim_win_get_buf(win), append and "!" or "")
+  vim.api.nvim_feedkeys(vim.keycode(command), "ni", false)
+end
+
 return M
