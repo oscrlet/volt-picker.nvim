@@ -193,6 +193,8 @@ local function resolve_preview(opts)
     return opts.preview, "fn"
   elseif type(opts.preview_fn) == "function" then
     return opts.preview_fn, "fn"
+  elseif opts.preview == "text" then
+    return nil, "text"
   elseif opts.preview == "item" or opts.preview == "preview" then
     return nil, "item"
   else
@@ -551,7 +553,7 @@ local function build_session(source, opts)
     origin      = opts.origin,
     format      = opts.format,         -- iter AK: custom row renderer
     snacks_format = opts.snacks_format, -- iter BG: drive snacks formatter for this source
-    preview_src = build_preview_src,   -- iter AK / C6: "item" | "fn" | nil
+    preview_src = build_preview_src,   -- "item" | "fn" | "text" | nil
     preview_fn  = build_preview_fn,    -- iter BG / C6: dir_peek/node_peek fn | nil
     source_root = opts.source_root,
     presentation = opts.presentation
@@ -2111,12 +2113,11 @@ end
 --   opts.prompt       — title
 --   opts.format_item  — item → display string (default tostring)
 --   opts.kind         — hint (unused; accepted for compatibility)
---   opts.volt         — optional {width, max_items, status} or function(entries) returning it
+--   opts.volt         — layout or function(entries) returning it. May prepare
+--                       search text, item.preview.text and a separate formatter.
 --   on_choice(item, idx) — chosen item + 1-based index, or (nil) on cancel.
 --
 -- Install with:  vim.ui.select = require("volt-picker").select
--- PIECE 1 (minimal): the function only. Not wired to vim.ui.select yet, so
--- this is inert until a caller invokes it.
 function M.select(items, opts, on_choice)
   items = items or {}
   opts = opts or {}
@@ -2166,11 +2167,13 @@ function M.select(items, opts, on_choice)
     M._last_select = M.open("custom", {
       title      = opts.prompt and (" " .. vim.trim(opts.prompt) .. " ") or " Select ",
       width      = layout.width,
-      height     = layout.max_items and 6 + 3 * math.min(#entries, layout.max_items),
+      height     = layout.height or (layout.max_items and 6 + 3 * math.min(#entries, layout.max_items)),
       status     = layout.status,
       items      = entries,
-      preview    = false,
-      format     = function(e) return { { e.text or "", "PickerFile" } } end,
+      preview    = layout.preview or false,
+      presentation = layout.presentation,
+      presentation_keys = layout.presentation_keys,
+      format     = layout.format or function(e) return { { e.text or "", "PickerFile" } } end,
       on_confirm = function(e, close_fn)
         -- iter BL: explicit close (on_confirm no longer auto-tears down).
         if close_fn then close_fn() end

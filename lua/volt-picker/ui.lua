@@ -616,19 +616,51 @@ local function picker_origin_col(self)
   return math.max(0, math.floor((vim.o.columns - envelope) / 2) + reserve)
 end
 
+local function usable_height()
+  local status = vim.o.laststatus > 0 and 1 or 0
+  return vim.o.lines - math.max(1, vim.o.cmdheight) - status
+end
+
+local function has_heading(self)
+  local status = self._status_current or self._status_initial
+  return type(status) == "table" and type(status.heading) == "string"
+end
+
+-- An explicit height belongs to the status shelf. Keep the Router rail's
+-- original height as the default for existing breadcrumb layouts.
+local function status_rows(status, hints)
+  if type(status) ~= "table" then return 0 end
+  local rows = tonumber(status.rows)
+    or (type(status.heading) == "string" and 3)
+    or (hints and hints.placement == "left" and (tonumber(hints.icon_rows) or 3))
+    or 1
+  -- Leave space for one comfortable item, input, borders and gap.
+  return math.max(1, math.min(math.floor(rows), usable_height() - 10))
+end
+
+local function picker_height(requested, form, row_height, rows)
+  local usable = usable_height()
+  local cap = math.min(math.max(12, usable - 4), usable - rows - 1)
+  local height = math.min(requested or math.max(20, math.floor(usable * 0.8)), cap)
+  local chrome = form == "drawer" and 5 or 6
+  local content = math.max(row_height, height - chrome)
+  content = content - content % row_height
+  return content + chrome, content
+end
+
+local function picker_origin_row(self)
+  local usable = usable_height()
+  local rows = self.status_position == "top" and self.status_rows or 0
+  local centered = math.floor((usable - self.height - rows) / 2) + rows
+  local origin = self.origin and self.origin.row or centered
+  return math.max(0, math.min(origin, usable - self.height - 1))
+end
+
 function M.new(opts)
   opts = opts or {}
   local origin_row = type(opts.origin) == "table" and tonumber(opts.origin.row) or nil
   local origin_col = type(opts.origin) == "table" and tonumber(opts.origin.col) or nil
-  -- iter AB: usable vertical area excludes cmdline + global statusline.
-  -- Without this correction, centering against vim.o.lines visually
-  -- shifts the picker upward (cmdline eats screen-bottom rows).
-  local statusline_rows = (vim.o.laststatus > 0) and 1 or 0
-  local cmd_rows        = math.max(1, vim.o.cmdheight or 1)
-  local usable_lines    = math.max(12, vim.o.lines - cmd_rows - statusline_rows)
-
   local screen_w_cap = screen_width_cap(vim.o.columns)
-  local screen_h_cap = math.max(12, usable_lines - 4)
   -- Layout sources: opts (per-call) > config.layout (setup) > computed default.
   local cfg_w = opt("layout.width",  nil)
   local cfg_h = opt("layout.height", nil)
@@ -636,20 +668,11 @@ function M.new(opts)
     opts.width or cfg_w or math.max(120, math.floor(vim.o.columns * 0.8)),
     screen_w_cap
   )
-  local height = math.min(
-    opts.height or cfg_h or math.max(20, math.floor(usable_lines * 0.8)),
-    screen_h_cap
-  )
-
   local presentation = normalize_presentation(opts,
     (opts.preview ~= false) and (opt("layout.preview", true) ~= false))
-  local vertical_chrome = presentation.form == "drawer" and 5 or 6
   local row_height = presentation.list_density == "compact" and 1 or 3
-
-  -- Round the Body to complete target blocks. Comfortable targets retain the
-  -- established three-cell rhythm; compact tree/git views consume one row.
-  local content_h = math.max(row_height, height - vertical_chrome)
-  height = (content_h - (content_h % row_height)) + vertical_chrome
+  local rows = status_rows(opts.status, opts.hints)
+  local height, list_content_h = picker_height(opts.height or cfg_h, presentation.form, row_height, rows)
 
   -- iter Q geometry. The bounding box is `total_width × height`. Split:
   --   input  : top-left, 1 content row + 2 border rows = 3 visual rows.
@@ -661,6 +684,10 @@ function M.new(opts)
   -- semantic state API.
   local mode = presentation.form == "drawer" and "single"
       or (type(opts.presentation) == "table" and responsive_mode(vim.o.columns) or "dual")
+  if mode ~= "dual" and presentation.preview_visible and type(opts.presentation) == "table"
+      and opts.presentation.narrow_focus == "preview" then
+    presentation.focus = "preview"
+  end
   local preview_enabled = presentation.preview_visible and mode == "dual"
   if type(opts.presentation) ~= "table" and opts.preview == false then preview_enabled = false end
   local preview_pct = opts.preview_pct
@@ -688,13 +715,14 @@ function M.new(opts)
   --   list visual:      list_content + 2 borders
   --   total          =  H
   -- ⇒ list_content = H - 6 (Overlay) or H - 5 (Drawer).
-  local list_content_h = math.max(1, height - vertical_chrome)
   local visible_count = math.max(1, math.floor(list_content_h / row_height))
 
   local self = setmetatable({
     -- geometry
     total_width    = total_width,
     preferred_width = opts.width or cfg_w,
+    preferred_height = opts.height or cfg_h,
+    status_rows    = rows,
     height         = height,
     width          = left_w,           -- left column content width (input + list)
     left_w         = left_w,
@@ -745,7 +773,7 @@ function M.new(opts)
     preview_src    = opts.preview_src,   -- "item" → read item.preview.{text,ft}; else file path
     source_root    = opts.source_root and vim.fs.normalize(opts.source_root) or nil,
     -- iter AP: status bar (statusline-style, top or bottom of picker).
-    -- nil = disabled. Shape: { left = string|chip, right = string|chip }.
+    -- nil = disabled. Supply left/right segments or one full-width heading.
     _status_initial = opts.status,
     status_position = opts.status_position or opt("status.position", "top"),
     _hints_initial  = opts.hints,
@@ -862,7 +890,9 @@ function UI:scroll_preview(delta)
   if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then return false end
   delta = tonumber(delta) or 0
   if delta == 0 then return true end
-  local motion = tostring(math.abs(delta)) .. (delta > 0 and "j" or "k")
+  -- Prose can be a single wrapped paragraph spanning multiple screens.
+  local motion = tostring(math.abs(delta)) .. (self.preview_src == "text" and "g" or "")
+      .. (delta > 0 and "j" or "k")
   pcall(api.nvim_win_call, self.preview_win, function() vim.cmd("normal! " .. motion) end)
   return true
 end
@@ -884,6 +914,10 @@ function UI:_install_preview_buffer_keymaps()
   if not (self.preview_buf and api.nvim_buf_is_valid(self.preview_buf)) then return end
   local opts = { buffer = self.preview_buf, nowait = true, silent = true }
   local nav = require('volt-picker.config').get().navigation
+  if self.preview_src == "text" then
+    vim.keymap.set("n", "<Down>", "gj", opts)
+    vim.keymap.set("n", "<Up>", "gk", opts)
+  end
   vim.keymap.set("n", nav.down, function() self:scroll_preview(1) end, opts)
   vim.keymap.set("n", nav.up, function() self:scroll_preview(-1) end, opts)
   vim.keymap.set("n", nav.left, '<Left>', opts)
@@ -1097,6 +1131,10 @@ function UI:_update_preview_chrome(item)
     "FloatBorder:" .. (focused and "PickerPreviewBorderFocus" or "PickerPreviewBorder"),
     "SignColumn:PickerPreviewBg",
   }, ",")
+  if has_heading(self) then
+    vim.wo[self.preview_win].winbar = ""
+    return
+  end
   local identity = self:_preview_identity(item):gsub("%%", "%%%%")
   local externalized = self.status_right_win
     and api.nvim_win_is_valid(self.status_right_win)
@@ -1111,21 +1149,16 @@ end
 function UI:_reflow_presentation()
   if not (self.input_win and api.nvim_win_is_valid(self.input_win)
       and self.list_win and api.nvim_win_is_valid(self.list_win)) then return false end
-  local input_pos = api.nvim_win_get_position(self.input_win)
-  local list_pos = api.nvim_win_get_position(self.list_win)
-  if self.presentation.form == "drawer" then
-    list_pos[1] = input_pos[1] + 3
-  elseif list_pos[1] - input_pos[1] ~= 4 then
-    list_pos[1] = input_pos[1] + 4
-  end
+  local input_row = picker_origin_row(self) + 1
+  local list_row = input_row + (self.presentation.form == "drawer" and 3 or 4)
   local origin_col = picker_origin_col(self)
   local left_w, right_w = self:_presentation_widths()
   api.nvim_win_set_config(self.input_win, {
-    relative = "editor", row = input_pos[1], col = origin_col, width = left_w,
+    relative = "editor", row = input_row, col = origin_col, width = left_w,
     height = 1, style = "minimal", border = self.border,
   })
   api.nvim_win_set_config(self.list_win, {
-    relative = "editor", row = list_pos[1], col = origin_col, width = left_w,
+    relative = "editor", row = list_row, col = origin_col, width = left_w,
     height = self.list_content_h, style = "minimal", border = self.border,
   })
   self.left_w, self.width = left_w, left_w
@@ -1137,7 +1170,7 @@ function UI:_reflow_presentation()
   else
     local preview_width = single_preview and left_w or right_w
     local preview_col = single_preview and origin_col or (origin_col + left_w + 4)
-    local preview_row = single_preview and list_pos[1] or input_pos[1]
+    local preview_row = single_preview and list_row or input_row
     local preview_height = single_preview and self.list_content_h or math.max(1, self.height - 2)
     if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then
       self.preview_buf, self.preview_win = self:_create_preview_win(
@@ -1468,7 +1501,7 @@ end
 -- Truncate a raw `{text, hl}` segment list to a display-width budget, adding an
 -- ellipsis on the segment that crosses the edge (mirrors _build_grep_content_row's
 -- char-budget truncate). Keeps long format/snacks_format rows from overflowing.
-local function clamp_segs(raw, budget)
+local function clamp_segs(raw, budget, truncate)
   local used, out = 0, {}
   for _, s in ipairs(raw) do
     local text, hl = s[1], s[2]
@@ -1478,7 +1511,7 @@ local function clamp_segs(raw, budget)
       used = used + w
     else
       local room = budget - used
-      if room > 0 then out[#out + 1] = { truncate_path(text, room, "tail"), hl } end
+      if room > 0 then out[#out + 1] = { truncate_path(text, room, truncate), hl } end
       break
     end
   end
@@ -1494,7 +1527,9 @@ function UI:_wrap_segs_for_sel(raw, sel, marked)
   -- grep/snacks-format line) stop at the right padding instead of bleeding to
   -- the window edge. Previously only sel/marked rows looked right because
   -- _paint_sel_block's right mask hid the overflow; plain rows overflowed.
-  raw = clamp_segs(raw, math.max(1, self:_inner_w() - rail_w))
+  -- Choice labels often differ only at the end of a shared prefix.
+  raw = clamp_segs(raw, math.max(1, self:_inner_w() - rail_w),
+    self.preview_src == "text" and "middle" or "tail")
   local out = {}
   if block then
     if sel then
@@ -1746,6 +1781,22 @@ end
 
 -- ─── Redraw ───────────────────────────────────────────────────────────────────
 
+local function preview_hint(self)
+  if self.preview_src ~= "text" or self.responsive_mode == "dual"
+      or not self.presentation.preview_available or not self.presentation_keys then return end
+  -- A compact choice can lose text when a large terminal shrinks.
+  if not self.presentation.preview_visible and self.total_width >= (self.preferred_width or 0) then return end
+  local key = self.presentation_keys.toggle_preview
+  if type(key) ~= "string" or key == "" then return end
+  local hint = self.presentation.focus == "preview" and "Esc  Back" or
+      key:gsub("^<[Cc]%-(.)>$", function(k) return "Ctrl-" .. k:upper() end) .. "  Preview"
+  local used = self.input_lead + strw(self.prompt or "") + strw(self.pattern or "")
+  if used + strw(hint) + 4 > self.width then return end
+  api.nvim_buf_set_extmark(self.input_buf, self.input_ns, 0, 0, {
+    virt_text = { { hint .. " ", "PickerStatusDim" } }, virt_text_pos = "right_align",
+  })
+end
+
 function UI:redraw_input()
   -- iter T: 3-line buf. Rows = `<pad>/<lead><prompt><pattern>/<pad>`. Content
   -- on lnum 2 (buf row 1).
@@ -1766,6 +1817,7 @@ function UI:redraw_input()
         hl_group = "PickerPrompt",
       })
     end
+    preview_hint(self)
   end
 end
 
@@ -2361,8 +2413,27 @@ function UI:_render_preview(item)
   end
 end
 
+-- A choice is already in memory. Render it alongside its highlight so even
+-- a quick confirmation sees the right detail. Never interpret text as a path.
+local function render_text_preview(self, item)
+  local buf, win = self.preview_buf, self.preview_win
+  if not (buf and api.nvim_buf_is_valid(buf) and win and api.nvim_win_is_valid(win)) then return end
+  local text = item and item.preview and item.preview.text or ""
+  if self._heading_overflow then text = text .. "\n\n" .. self._status_current.heading end
+  if self._preview_last_key == text then return end
+  local lines = vim.split(text:gsub("\r\n", "\n"), "\n", { plain = true })
+  table.insert(lines, 1, "")
+  vim.bo[buf].readonly, vim.bo[buf].modifiable = false, true
+  local ok, err = pcall(api.nvim_buf_set_lines, buf, 0, -1, false, lines)
+  vim.bo[buf].modified, vim.bo[buf].modifiable, vim.bo[buf].readonly = false, false, true
+  if not ok then error(err) end
+  api.nvim_win_set_cursor(win, { 1, 0 })
+  self._preview_last_key = text
+end
+
 function UI:set_preview(item)
   if not self.preview_enabled then return end
+  if self.preview_src == "text" then return render_text_preview(self, item) end
   local descriptor = require("volt-picker.preview_provider").resolve(item, {
     preview_fn = self.preview_fn,
   })
@@ -2536,6 +2607,7 @@ function UI:_install_input_autocmds()
           })
         end
       end
+      preview_hint(self)
       -- Coalesce: rapid typing must not stack one schedule-per-keystroke,
       -- each of which would synchronously call matcher:run → inner:init
       -- (~1-2ms regex compile). Keep only one pending flush; latest
@@ -2578,7 +2650,7 @@ function UI:_install_input_autocmds()
   -- preview, neovim will scroll/redraw those windows under j/k and the
   -- left half visually shifts. The picker is an input-only UI: focus
   -- belongs on input_win. Snap back whenever focus lands elsewhere.
-  api.nvim_create_autocmd("WinEnter", {
+  self._focus_autocmd = api.nvim_create_autocmd("WinEnter", {
     callback = function()
       local cur = api.nvim_get_current_win()
       local preview_is_target = cur == self.preview_win
@@ -2600,6 +2672,7 @@ function UI:_install_input_autocmds()
         local cap = screen_width_cap(vim.o.columns)
         self.total_width = math.min(
           self.preferred_width or math.max(120, math.floor(vim.o.columns * 0.8)), cap)
+        self:_resize_status()
         self:_reflow_presentation()
         self:_apply_presentation_focus()
         self:_sync_presentation_context()
@@ -2648,9 +2721,9 @@ function UI:_create_preview_win(width, row, col, height)
     vim.wo[win].linebreak = true   -- break at word boundary
     vim.wo[win].breakindent = true -- continuation aligns
   end)
-  -- iter T: line numbers in preview gutter. Overrides style="minimal" default.
+  -- Structured choices have prose rather than source line addresses.
   pcall(function()
-    vim.wo[win].number = true
+    vim.wo[win].number = self.preview_src ~= "text"
     vim.wo[win].numberwidth = 4
   end)
   vim.schedule(function()
@@ -2693,25 +2766,8 @@ function UI:open()
   --   row origin_r + 5    : list content start (items, no lead pad)
   -- Drawer removes that breathing row, so List border/content start at +3/+4.
   -- Preview top border at origin_r, content from origin_r+1.
-  local W, H = self.total_width, self.height
-  -- iter AB: center against usable_lines (excludes cmdline + statusline)
-  -- so visible top/bottom padding to the editable area is symmetric.
-  local statusline_rows = (vim.o.laststatus > 0) and 1 or 0
-  local cmd_rows        = math.max(1, vim.o.cmdheight or 1)
-  local usable_lines    = math.max(12, vim.o.lines - cmd_rows - statusline_rows)
-  -- Top status chrome lives outside H. Center the complete visual envelope,
-  -- otherwise a three-row breadcrumb steals breathing room only from above
-  -- while leaving the old, larger gap below the Picker body.
-  local top_chrome_rows = 0
-  if type(self._status_initial) == "table"
-      and (self.status_position or "top") == "top" then
-    top_chrome_rows = self._hints_initial and self._hints_initial.placement == "left"
-        and math.max(1, tonumber(self._hints_initial.icon_rows) or 3) or 1
-  end
-  local envelope_h = H + top_chrome_rows
-  local centered_r = math.floor((usable_lines - envelope_h) / 2) + top_chrome_rows
-  local origin_r = self.origin and self.origin.row or centered_r
-  origin_r = math.max(0, math.min(origin_r, usable_lines - H))
+  local H = self.height
+  local origin_r = picker_origin_row(self)
   local origin_c = picker_origin_col(self)
   local left_w  = self.left_w
   local right_w = self.right_w
@@ -3173,9 +3229,16 @@ function UI:_close_hint_bar()
   self.hint_labels_visible = false
 end
 
+function UI:_resize_status()
+  self.status_rows = status_rows(self._status_current or self._status_initial, self._hints_initial)
+  self.height, self.list_content_h = picker_height(
+    self.preferred_height, self.presentation.form, self.row_height, self.status_rows)
+  self.visible_count = math.max(1, math.floor(self.list_content_h / self.row_height))
+  self:_recompute_top()
+end
+
 local function status_row(self)
   if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then return nil end
-  local in_cfg = api.nvim_win_get_config(self.input_win)
   local in_pos = api.nvim_win_get_position(self.input_win)
   local pos    = self.status_position or "top"
   if pos == "bottom" then
@@ -3187,9 +3250,7 @@ local function status_row(self)
     if row >= vim.o.lines then row = math.max(0, vim.o.lines - 1) end
     return row
   end
-  local rows = self._hints_initial and self._hints_initial.placement == "left"
-      and math.max(1, tonumber(self._hints_initial.icon_rows) or 3) or 1
-  return math.max(in_pos[1] - rows - STATUS_GAP, 0)
+  return math.max(in_pos[1] - self.status_rows - STATUS_GAP, 0)
 end
 
 local function side_geometry(self, side)
@@ -3205,15 +3266,14 @@ local function side_geometry(self, side)
   local cfg = api.nvim_win_get_config(target)
   local pos = api.nvim_win_get_position(target)
   local pad = border_thickness(cfg.border) * 2
-  return { row = row, col = pos[2], width = (cfg.width or 1) + pad }
+  return { row = row, col = pos[2], width = has_heading(self) and self.total_width or cfg.width + pad }
 end
 
 local function open_side_win(self, side)
   local g = side_geometry(self, side)
   if not g then return nil, nil, nil end
   local buf = api.nvim_create_buf(false, true)
-  local rows = self._hints_initial and self._hints_initial.placement == "left"
-      and math.max(1, tonumber(self._hints_initial.icon_rows) or 3) or 1
+  local rows = self.status_rows
   local lines = {}
   for _ = 1, rows do lines[#lines + 1] = "" end
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -3245,13 +3305,15 @@ end
 function UI:_open_status_bar()
   if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then return end
   if self.status_left_win and api.nvim_win_is_valid(self.status_left_win) then return end
+  if self.status_rows == 0 then self.status_rows = status_rows({}, self._hints_initial) end
   self.status_left_win,  self.status_left_buf,  self.status_left_ns  = open_side_win(self, "left")
-  if self.preview_enabled and self.responsive_mode == "dual" then
+  if not has_heading(self) and self.preview_enabled and self.responsive_mode == "dual" then
     self.status_right_win, self.status_right_buf, self.status_right_ns = open_side_win(self, "right")
   end
 end
 
 function UI:_close_status_bar()
+  self._heading_overflow = nil
   for _, side in ipairs({ "left", "right" }) do
     local w = self["status_" .. side .. "_win"]
     local b = self["status_" .. side .. "_buf"]
@@ -3417,7 +3479,30 @@ end
 ---   array of strings / chip dicts       → multiple pills with gaps
 function UI:set_status(segments)
   segments = segments or {}
+  local was_heading = has_heading(self)
+  self._heading_overflow = nil
   self._status_current = vim.deepcopy(segments)
+  if self.status_left_win and (was_heading ~= has_heading(self)
+      or self.status_rows ~= status_rows(segments, self._hints_initial)) then
+    self:_resize_status()
+    return self:_reflow_presentation()
+  end
+  if has_heading(self) then
+    local buf, ns = self.status_left_buf, self.status_left_ns
+    if not (buf and api.nvim_buf_is_valid(buf)) then return end
+    local chunks, overflow = require("volt-picker.heading").layout(
+      segments.heading, segments.context, self.total_width, self.status_rows)
+    self._heading_overflow = overflow
+    api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    for row, line in ipairs(chunks) do
+      if #line > 0 then
+        api.nvim_buf_set_extmark(buf, ns, row - 1, 0, {
+          virt_text = line, virt_text_pos = "overlay", hl_mode = "combine",
+        })
+      end
+    end
+    return
+  end
   local aspect = self._hints_initial and tonumber(self._hints_initial.cell_aspect) or nil
   -- The shelf has no border while the query float retains an invisible,
   -- background-coloured border as optical padding. Match screen columns,
@@ -3462,14 +3547,19 @@ function UI:_reflow_chrome()
     local g = side_geometry(self, side)
     if not g then return end
     local cfg = api.nvim_win_get_config(win)
+    if cfg.height ~= self.status_rows then
+      local lines = {}
+      for _ = 1, self.status_rows do lines[#lines + 1] = "" end
+      api.nvim_buf_set_lines(api.nvim_win_get_buf(win), 0, -1, false, lines)
+    end
     api.nvim_win_set_config(win, {
       relative = "editor", row = g.row, col = g.col, width = g.width,
-      height = cfg.height, style = "minimal", border = "none", focusable = false,
+      height = self.status_rows, style = "minimal", border = "none", focusable = false,
       zindex = cfg.zindex, noautocmd = true,
     })
   end
   place("left", self.status_left_win)
-  if self.responsive_mode == "dual" and self.preview_enabled then
+  if not has_heading(self) and self.responsive_mode == "dual" and self.preview_enabled then
     if self.status_left_win and api.nvim_win_is_valid(self.status_left_win)
         and not (self.status_right_win and api.nvim_win_is_valid(self.status_right_win)) then
       self.status_right_win, self.status_right_buf, self.status_right_ns = open_side_win(self, "right")
@@ -3549,7 +3639,7 @@ function UI:reconcile(opts)
     -- _open_status_bar (called once at open time) creates the right side
     -- only when preview_enabled was true at the time; reconciling preview
     -- on later must do the same recovery.
-    if self.status_left_win and api.nvim_win_is_valid(self.status_left_win)
+    if not has_heading(self) and self.status_left_win and api.nvim_win_is_valid(self.status_left_win)
        and not (self.status_right_win and api.nvim_win_is_valid(self.status_right_win)) then
       self.status_right_win, self.status_right_buf, self.status_right_ns =
         open_side_win(self, "right")
@@ -3588,6 +3678,10 @@ function UI:close()
     (self._presentation_transition_generation or 0) + 1
   local closing_cursor = self._presentation_transition_cursor
   self._presentation_transition_cursor = nil
+  if self._focus_autocmd then
+    pcall(api.nvim_del_autocmd, self._focus_autocmd)
+    self._focus_autocmd = nil
+  end
   if self._responsive_autocmd then
     pcall(api.nvim_del_autocmd, self._responsive_autocmd)
     self._responsive_autocmd = nil
@@ -3655,5 +3749,12 @@ function M._reapply_highlights()
   sel_variant_cache = {}
   pcall(setup_highlights)
 end
+
+-- Base46 emits User NvThemeReload instead of ColorScheme. Wait until
+-- providers have refreshed both the list palette and the focus surface.
+api.nvim_create_autocmd("User", {
+  group = "PickerUiBlendBorders", pattern = "NvThemeReload",
+  callback = function() vim.schedule(M._reapply_highlights) end,
+})
 
 return M

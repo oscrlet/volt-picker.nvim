@@ -160,6 +160,38 @@ require("volt-picker").select(items, { prompt = "Pick one:" }, function(choice)
 end)
 ```
 
+For a question with longer options, pass `opts.volt` as a table or as a
+function of the wrapped entries. The callback still receives the original
+item and index. Keep search text independent of the rendered label.
+
+```lua
+require("volt-picker").select(choices, {
+  format_item = function(choice) return choice.label end,
+  volt = function(entries)
+    for i, entry in ipairs(entries) do
+      entry.label = entry.text
+      entry.text = entry.label .. " " .. choices[i].description
+      entry.preview = { text = entry.label .. "\n\n" .. choices[i].description }
+    end
+    return {
+      width = 134, height = 18,
+      status = { rows = 3, heading = "Which project?", context = "1/2" },
+      format = function(entry) return { { entry.label, "PickerFile" } } end,
+      preview = "text",
+      presentation = { preview_visible = true },
+      presentation_keys = { toggle_preview = "<C-p>", toggle_focus = "<C-n>" },
+    }
+  end,
+}, on_choice)
+```
+
+`status.rows` is independent of the shortcut rail. A heading spans the entire
+picker and wraps within its rows, with context aligned right. Overflow adds
+the original heading to the read-only text preview. Text is rendered directly
+with soft wrapping and no file lookup or line numbers. In single-pane mode,
+`presentation.narrow_focus = "preview"` opens the detail first. Esc returns
+to the list. Plain selects retain their compact layout.
+
 ### Presentation forms
 
 The default `presentation.form = "overlay"` keeps the centered Picker/Preview
