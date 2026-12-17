@@ -7,7 +7,7 @@ local surface = require("volt-picker.surface")
 local ns = api.nvim_create_namespace("volt_input")
 local M = {}
 
-local function place(pane, row, col, width, height, border)
+local function place(pane, row, col, width, height, border, passive)
   local config = {
     relative = "editor", row = row, col = col, width = math.max(1, width),
     height = math.max(1, height), border = border or "none",
@@ -18,7 +18,7 @@ local function place(pane, row, col, width, height, border)
   end
   config.style, config.zindex = "minimal", pane.z
   config.focusable, config.noautocmd = pane.focus == true, not pane.focus
-  pane.win = api.nvim_open_win(pane.buf, pane.focus == true, config)
+  pane.win = api.nvim_open_win(pane.buf, pane.focus == true and not passive, config)
   local wo = vim.wo[pane.win]
   wo.winhl = "Normal:" .. pane.hl .. ",NormalFloat:" .. pane.hl .. ",EndOfBuffer:" .. pane.hl
     .. ",FloatBorder:PickerInputBorder,FloatFooter:PickerStatusDim"
@@ -44,6 +44,10 @@ end
 function M.open(opts, callback)
   opts = opts or {}
   opts = vim.tbl_extend("keep", opts, { heading = opts.prompt or "", rows = 3 })
+  if opts.question then
+    opts.preview_key = opts.preview_key or "<C-p>"
+    opts.focus_key = opts.focus_key or "<C-n>"
+  end
   local multiline = opts.mode == "buffer"
   local origin = api.nvim_get_current_win()
   local title = pane("PickerChromeSurface", 75)
@@ -90,60 +94,99 @@ function M.open(opts, callback)
     end
   end
 
+  -- Visibility belongs to this field. Reading temporarily owns focus and
+  -- is independent of the wide-screen preference that survives a resize.
+  local visible, reading, overflow = opts.preview_visible ~= false, nil, false
+  local back, toggle
+  local function new_preview()
+    local view = pane("PickerPreviewBg", 78, true)
+    local keys = { buffer = view.buf, silent = true, nowait = true }
+    for _, key in ipairs({ "q", "<Esc>", opts.focus_key }) do
+      vim.keymap.set("n", key, back, keys)
+    end
+    vim.keymap.set("n", opts.preview_key, toggle, keys)
+    vim.keymap.set("n", "<CR>", "<Nop>", keys)
+    vim.keymap.set("n", "<Down>", "gj", keys)
+    vim.keymap.set("n", "<Up>", "gk", keys)
+    for key, motion in pairs({ ["<PageDown>"] = "gj", ["<PageUp>"] = "gk" }) do
+      vim.keymap.set("n", key, function()
+        vim.cmd("normal! " .. math.max(1, api.nvim_win_get_height(view.win) - 2) .. motion)
+      end, keys)
+    end
+    if not opts.question then
+      local lines = vim.split(opts.heading:gsub("\r\n", "\n"), "\n", { plain = true })
+      api.nvim_buf_set_lines(view.buf, 0, -1, false, lines)
+      vim.bo[view.buf].modifiable, vim.bo[view.buf].readonly = false, true
+    end
+    return view
+  end
+
   local function reflow()
     if done then return end
     layout = ui.input_geometry(opts)
     local g = layout
     local body = g.row + g.rows + 1
+    overflow = heading.overflows(opts, g.width)
+    local side = opts.question and g.dual and visible and (overflow or reading ~= nil)
+    local opened = reading ~= nil or side
+    local left, right = ui.pane_widths(g.width, side)
     api.nvim_buf_set_lines(title.buf, 0, -1, false, vim.fn["repeat"]({ "" }, g.rows))
     place(title, g.row, g.col, g.width, g.rows)
-    local overflow = heading.render(title.buf, ns, opts, g.width, g.rows)
-    place(frame, body, g.col, g.width - 2, 3, border)
-    place(editor, body + 2, g.col + 3, g.width - 6, 1)
+    overflow = heading.render(title.buf, ns, opts, g.width, g.rows, opts.preview_key, opened)
+    local h = editor.win and api.nvim_win_get_height(editor.win) or 1
+    place(frame, body, g.col, left, h + 2, border)
+    place(editor, body + 2, g.col + 3, left - 4, h)
     fit()
-    if opts.preview_key then
-      local key = opts.preview_key:gsub("^<[Cc]%-(.)>$", function(k) return "Ctrl-" .. k:upper() end)
-      local footer = overflow and (" " .. key .. "  Question ") or ""
+    if opts.preview_key and not opts.question then
+      local footer = overflow and (" " .. heading.key_label(opts.preview_key) .. "  Question ") or ""
       api.nvim_win_set_config(frame.win, { footer = footer, footer_pos = "right" })
     end
-    if preview then
-      place(preview, body, g.col, g.width - 2, g.available - 2, border)
+    if not opened then
+      local old = preview
+      preview = nil
+      close(old)
+      return
+    end
+    preview = preview or new_preview()
+    local height = opts.question and g.height or g.available
+    place(preview, body, side and g.col + left + 4 or g.col,
+      side and right or left, height - 2, border, true)
+    if opts.question then
+      api.nvim_win_set_config(preview.win, { focusable = reading ~= nil })
+      require("volt-picker.question").render(preview.win, preview.buf, opts.heading, nil,
+        { toggle_preview = opts.preview_key, toggle_focus = opts.focus_key }, reading ~= nil)
+    else
       vim.wo[preview.win].signcolumn = "yes:1"
     end
   end
 
-  local function back()
-    if done or not preview then return end
-    local old = preview
-    preview = nil
-    close(old)
-    if api.nvim_win_is_valid(editor.win) then
-      api.nvim_set_current_win(editor.win)
-      if old.insert then
-        local line = api.nvim_buf_get_lines(buf, old.cursor[1] - 1, old.cursor[1], false)[1]
-        if line then api.nvim_win_set_cursor(editor.win, old.cursor) end
-        surface.enter_input(editor.win, line and old.cursor[2] >= #line)
-      end
+  back = function()
+    if done or not reading then return end
+    local old = reading
+    reading = nil
+    if not api.nvim_win_is_valid(editor.win) then return cancel() end
+    api.nvim_set_current_win(editor.win)
+    reflow()
+    vim.fn.winrestview(old.view)
+    if old.insert then
+      surface.enter_input(editor.win, old.view.col >= #api.nvim_get_current_line())
     end
   end
 
-  local function show_question()
-    preview = pane("PickerPreviewBg", 78, true)
-    preview.cursor = api.nvim_win_get_cursor(editor.win)
-    preview.insert = api.nvim_get_mode().mode:sub(1, 1) == "i"
+  local function read()
+    if reading then return back() end
+    if opts.question and not overflow then return end
+    reading = { insert = api.nvim_get_mode().mode:sub(1, 1) == "i", view = vim.fn.winsaveview() }
     vim.cmd("stopinsert")
-    local lines = vim.split(opts.heading:gsub("\r\n", "\n"), "\n", { plain = true })
-    api.nvim_buf_set_lines(preview.buf, 0, -1, false, lines)
-    vim.bo[preview.buf].modifiable, vim.bo[preview.buf].readonly = false, true
-    local keys = { buffer = preview.buf, silent = true, nowait = true }
-    for _, key in ipairs({ "q", "<Esc>", opts.preview_key }) do vim.keymap.set("n", key, back, keys) end
-    vim.keymap.set("n", "<Down>", "gj", keys)
-    vim.keymap.set("n", "<Up>", "gk", keys)
-    for key, motion in pairs({ ["<PageDown>"] = "gj", ["<PageUp>"] = "gk" }) do
-      vim.keymap.set("n", key, function()
-        vim.cmd("normal! " .. math.max(1, api.nvim_win_get_height(preview.win) - 2) .. motion)
-      end, keys)
-    end
+    reflow()
+    api.nvim_set_current_win(preview.win)
+  end
+
+  toggle = function()
+    if not opts.question or not layout.dual then return read() end
+    if not overflow and not reading then return end
+    visible = not visible
+    if reading then return back() end
     reflow()
   end
 
@@ -173,7 +216,14 @@ function M.open(opts, callback)
       vim.keymap.set({ "n", "i" }, "<CR>", submit, keys)
       vim.keymap.set({ "n", "i" }, "<Esc>", cancel, keys)
     end
-    if opts.preview_key then vim.keymap.set({ "n", "i" }, opts.preview_key, show_question, keys) end
+    if opts.preview_key then
+      vim.keymap.set({ "n", "i" }, opts.preview_key, toggle, keys)
+      if opts.focus_key then
+        vim.keymap.set({ "n", "i" }, opts.focus_key, function()
+          if preview then read() end
+        end, keys)
+      end
+    end
 
     -- Only a deliberate :w / :write confirms an answer. A session save,
     -- :wall or :update must not submit anything to the caller.
@@ -200,7 +250,12 @@ function M.open(opts, callback)
     api.nvim_create_autocmd("WinClosed", { group = group, callback = function(event)
       local win = tonumber(event.match)
       if win == editor.win or win == frame.win or win == title.win then vim.schedule(cancel)
-      elseif preview and win == preview.win then vim.schedule(back) end
+      elseif preview and win == preview.win then
+        preview, visible = nil, false
+        vim.schedule(function()
+          if reading then back() else reflow() end
+        end)
+      end
     end })
     api.nvim_win_set_cursor(editor.win, { api.nvim_buf_line_count(buf), 0 })
     surface.enter_input(editor.win, true)

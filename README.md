@@ -192,6 +192,17 @@ with soft wrapping and no file lookup or line numbers. In single-pane mode,
 `presentation.narrow_focus = "preview"` opens the detail first. Esc returns
 to the list. Plain selects retain their compact layout.
 
+For a single-line question, set `status.question = true` with three rows.
+The middle row reserves a place for the preview shortcut if the heading
+overflows. The reader puts the full question above the selected option.
+Set `entry.preview.title` to label each option and `status.choice_width` to
+the width required to fit the longest option including its insets. A wide
+picker opens the reader if needed. The narrow reader uses the entire area
+below the heading. Focusing the reader reveals both texts without truncation.
+The select layout can retain the user's wide-screen choice through
+`on_presentation_change(state, mode)` using `state.preview_visible` when
+`mode == "dual"`.
+
 ### Input
 
 Use `require("volt-picker").input(opts, on_confirm)` for an individual field.
@@ -219,6 +230,11 @@ end)
   Pass the preceding picker's width and height to preserve its header
   position. The optional preview key opens the full heading for reading.
   Esc returns to the same editing position.
+- For the single-line question style, pass `question = true` and the
+  preceding picker's `preview_visible` preference. When the question is
+  clipped, `preview_key` (Ctrl-P) toggles the reader. At 90 columns or more,
+  `focus_key` (Ctrl-N) moves focus between the editor and reader. Otherwise
+  the reader temporarily covers the answer area. Esc returns to the editor.
 - Calling the returned function cancels that field. The callback receives
   a string or nil once, after the editor closes. In a sequence of fields,
   `select` layouts can opt into `confirm_inline` to call the choice callback

@@ -38,6 +38,7 @@
 
 local api = vim.api
 local volt = require("volt")
+local heading = require("volt-picker.heading")
 local strw = vim.fn.strdisplaywidth
 local cfg  = require("volt-picker.config")
 
@@ -621,6 +622,15 @@ local function usable_height()
   return vim.o.lines - math.max(1, vim.o.cmdheight) - status
 end
 
+local function question_status(self)
+  local status = self._status_current or self._status_initial
+  if type(status) == "table" and status.question then return status end
+end
+
+local function needs_preview(status, width)
+  return (status.choice_width or 0) > width or heading.overflows(status, width)
+end
+
 local function has_heading(self)
   local status = self._status_current or self._status_initial
   return type(status) == "table" and type(status.heading) == "string"
@@ -669,6 +679,7 @@ function M.input_geometry(opts)
   return {
     row = row, col = math.floor((vim.o.columns - width) / 2), width = width, rows = rows,
     available = math.max(1, usable_height() - row - rows - 1),
+    height = height, dual = responsive_mode(vim.o.columns) == "dual",
   }
 end
 
@@ -703,6 +714,10 @@ function M.new(opts)
   if mode ~= "dual" and presentation.preview_visible and type(opts.presentation) == "table"
       and opts.presentation.narrow_focus == "preview" then
     presentation.focus = "preview"
+  end
+  local choice_detail = presentation.preview_visible
+  if type(opts.status) == "table" and opts.status.question and needs_preview(opts.status, total_width) then
+    presentation.preview_visible = true
   end
   local preview_enabled = presentation.preview_visible and mode == "dual"
   if type(opts.presentation) ~= "table" and opts.preview == false then preview_enabled = false end
@@ -750,6 +765,7 @@ function M.new(opts)
     origin         = origin_row and origin_col
       and { row = origin_row, col = origin_col } or nil,
     presentation   = presentation,
+    choice_detail = choice_detail,
     responsive_mode = mode,
     responsive_enabled = type(opts.presentation) == "table",
     presentation_keys = opts.presentation_keys,
@@ -879,13 +895,17 @@ function UI:_finish_presentation_transition(generation)
   if cursor ~= nil then vim.o.guicursor = cursor end
 end
 
-function UI:_presentation_widths()
-  if self.responsive_mode ~= "dual" then return math.max(1, self.total_width - 2), 0 end
-  if not self.presentation.preview_visible then return math.max(1, self.total_width - 2), 0 end
-  local budget = math.max(16, self.total_width - 6)
-  local right = math.max(8,
-    math.min(budget - 8, math.floor(budget * allocation_pct(self.presentation.allocation))))
+-- Inner widths exclude each pane's borders and the two-cell gutter.
+function M.pane_widths(width, dual, allocation)
+  if not dual then return math.max(1, width - 2), 0 end
+  local budget = math.max(16, width - 6)
+  local right = math.max(8, math.min(budget - 8, math.floor(budget * allocation_pct(allocation))))
   return budget - right, right
+end
+
+function UI:_presentation_widths()
+  return M.pane_widths(self.total_width, self.responsive_mode == "dual" and self.presentation.preview_visible,
+    self.presentation.allocation)
 end
 
 function UI:_unmount_preview()
@@ -930,6 +950,10 @@ function UI:_install_preview_buffer_keymaps()
   if not (self.preview_buf and api.nvim_buf_is_valid(self.preview_buf)) then return end
   local opts = { buffer = self.preview_buf, nowait = true, silent = true }
   local nav = require('volt-picker.config').get().navigation
+  if question_status(self) then
+    vim.keymap.set("n", "<CR>", "<Nop>", opts)
+    vim.keymap.set("n", "q", function() self:focus_list() end, opts)
+  end
   if self.preview_src == "text" then
     vim.keymap.set("n", "<Down>", "gj", opts)
     vim.keymap.set("n", "<Up>", "gk", opts)
@@ -1140,6 +1164,7 @@ function UI:_preview_identity(item)
 end
 
 function UI:_update_preview_chrome(item)
+  if question_status(self) then return end -- shared reader owns the winbar
   if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then return end
   local focused = self.presentation.focus == "preview"
   vim.wo[self.preview_win].winhl = table.concat({
@@ -1186,8 +1211,9 @@ function UI:_reflow_presentation()
   else
     local preview_width = single_preview and left_w or right_w
     local preview_col = single_preview and origin_col or (origin_col + left_w + 4)
-    local preview_row = single_preview and list_row or input_row
-    local preview_height = single_preview and self.list_content_h or math.max(1, self.height - 2)
+    local list_only = single_preview and not question_status(self)
+    local preview_row = list_only and list_row or input_row
+    local preview_height = list_only and self.list_content_h or math.max(1, self.height - 2)
     if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then
       self.preview_buf, self.preview_win = self:_create_preview_win(
         preview_width, preview_row, preview_col, preview_height)
@@ -1265,7 +1291,7 @@ function UI:set_presentation(patch, control)
     self:_finish_presentation_transition(transition)
   end
   if applied and not control.silent and self._on_presentation_change then
-    pcall(self._on_presentation_change, self:get_presentation())
+    pcall(self._on_presentation_change, self:get_presentation(), self.responsive_mode)
   end
   return applied
 end
@@ -1278,6 +1304,7 @@ function UI:toggle_preview()
     end
     return self:set_presentation({ preview_visible = true, focus = "preview" })
   end
+  if question_status(self) then self._question_visible = not self.presentation.preview_visible end
   return self:set_presentation({ preview_visible = not self.presentation.preview_visible })
 end
 
@@ -1798,14 +1825,19 @@ end
 -- ─── Redraw ───────────────────────────────────────────────────────────────────
 
 local function preview_hint(self)
-  if self.preview_src ~= "text" or self.responsive_mode == "dual"
-      or not self.presentation.preview_available or not self.presentation_keys then return end
-  -- A compact choice can lose text when a large terminal shrinks.
-  if not self.presentation.preview_visible and self.total_width >= (self.preferred_width or 0) then return end
+  local question = question_status(self)
+  if question and (self.preview_enabled or heading.overflows(question, self.total_width)) then return end
+  if self.preview_src ~= "text" or not self.presentation.preview_available or not self.presentation_keys then return end
+  if question then
+    if not self.choice_detail and not needs_preview(question, self.total_width) then return end
+  else
+    if self.responsive_mode == "dual" then return end
+    if not self.presentation.preview_visible and self.total_width >= (self.preferred_width or 0) then return end
+  end
   local key = self.presentation_keys.toggle_preview
   if type(key) ~= "string" or key == "" then return end
   local hint = self.presentation.focus == "preview" and "Esc  Back" or
-      key:gsub("^<[Cc]%-(.)>$", function(k) return "Ctrl-" .. k:upper() end) .. "  Preview"
+      heading.key_label(key) .. "  Preview"
   local used = self.input_lead + strw(self.prompt or "") + strw(self.pattern or "")
   if used + strw(hint) + 4 > self.width then return end
   api.nvim_buf_set_extmark(self.input_buf, self.input_ns, 0, 0, {
@@ -2434,6 +2466,11 @@ end
 local function render_text_preview(self, item)
   local buf, win = self.preview_buf, self.preview_win
   if not (buf and api.nvim_buf_is_valid(buf) and win and api.nvim_win_is_valid(win)) then return end
+  local status = question_status(self)
+  if status then
+    return require("volt-picker.question").render(win, buf, self._heading_overflow and status.heading,
+      item and item.preview, self.presentation_keys, self.presentation.focus == "preview")
+  end
   local text = item and item.preview and item.preview.text or ""
   if self._heading_overflow then text = text .. "\n\n" .. self._status_current.heading end
   if self._preview_last_key == text then return end
@@ -2688,6 +2725,12 @@ function UI:_install_input_autocmds()
         local cap = screen_width_cap(vim.o.columns)
         self.total_width = math.min(
           self.preferred_width or math.max(120, math.floor(vim.o.columns * 0.8)), cap)
+        local status = question_status(self)
+        if status and self.presentation.focus == "list" then
+          local visible = self._question_visible
+          if visible == nil then visible = self.choice_detail or needs_preview(status, self.total_width) end
+          self.presentation.preview_visible = visible
+        end
         self:_resize_status()
         self:_reflow_presentation()
         self:_apply_presentation_focus()
@@ -3508,8 +3551,8 @@ function UI:set_status(segments)
   if has_heading(self) then
     local buf, ns = self.status_left_buf, self.status_left_ns
     if not (buf and api.nvim_buf_is_valid(buf)) then return end
-    self._heading_overflow = require("volt-picker.heading").render(
-      buf, ns, segments, self.total_width, self.status_rows)
+    self._heading_overflow = heading.render(buf, ns, segments, self.total_width, self.status_rows,
+      self.presentation_keys and self.presentation_keys.toggle_preview, self.preview_enabled)
     return
   end
   local aspect = self._hints_initial and tonumber(self._hints_initial.cell_aspect) or nil

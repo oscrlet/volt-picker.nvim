@@ -35,13 +35,9 @@ local function wrap_width(text, width, remaining)
   return math.max(target, total - remaining)
 end
 
-local function take(text, width, last)
+function M.prefix(text, width)
   local line = fit(text, width)
-  if #line == #text then return line, "" end
-  if last then
-    local dots = cells("…") <= width and "…" or ""
-    return vim.trim(fit(text, width - cells(dots))) .. dots, text
-  end
+  if #line == #text then return line end
   local next_char = vim.fn.strcharpart(text:sub(#line + 1), 0, 1, true)
   if next_char ~= "" and ("，。、；：？！）》,.;:?!"):find(next_char, 1, true) then
     local n = vim.fn.strchars(line, true)
@@ -52,13 +48,19 @@ local function take(text, width, last)
   if line:find("%w$") and text:sub(#line + 1, #line + 1):find("%w") then
     line = line:match("^(.+)%s+%S*$") or line
   end
+  return line
+end
+
+local function take(text, width, last)
+  if last and cells(text) > width then
+    local dots = cells("…") <= width and "…" or ""
+    return vim.trim(fit(text, width - cells(dots))) .. dots, text
+  end
+  local line = M.prefix(text, width)
   return vim.trim(line), vim.trim(text:sub(#line + 1))
 end
 
----Return one list of virtual text chunks per header row and a boolean that
----tells the caller when to include the full heading in the detail view.
----Width is the full outer width of the picker, before horizontal padding.
-function M.layout(heading, context, width, rows)
+local function measure(heading, context, width)
   local pad = width >= 8 and 2 or 0
   local inner = width - 2 * pad
   local text = vim.trim(heading:gsub("%c", " "))
@@ -69,6 +71,52 @@ function M.layout(heading, context, width, rows)
     context = dots .. fit(context, limit - cells(dots), true)
   end
   local room = inner - (context == "" and 0 or cells(context) + 2)
+  return text, context, pad, inner, math.max(0, room)
+end
+
+function M.key_label(key)
+  return (key or ""):gsub("^<[Cc]%-(.)>$", function(k) return "Ctrl-" .. k:upper() end)
+end
+
+local function question_line(status, width)
+  local text, context, pad, _, room = measure(status.heading, status.context, width)
+  local first = vim.trim(status.heading):match("^([^\r\n]+)[\r\n]")
+  if first then text = vim.trim(first:gsub("%c", " ")) end
+  return first ~= nil or cells(text) > room, text, context, pad, room
+end
+
+function M.overflows(status, width)
+  return (question_line(status, width))
+end
+
+-- A question owns only the middle row. Reserve the key even while reading
+-- so that opening the preview never changes the visible prefix.
+local function summary(status, width, rows, key, opened)
+  local overflow, text, context, pad, room = question_line(status, width)
+  local hint = M.key_label(key)
+  if not overflow or hint == "" or cells(hint) + 4 > room then hint = "" end
+  if hint ~= "" then hint = "  " .. hint end
+  local title = text
+  if overflow then
+    local dots = room >= cells("…") and "…" or ""
+    title = vim.trim(M.prefix(text, room - cells(hint) - cells(dots))) .. dots
+  end
+  local row = { { string.rep(" ", pad) }, { title, "PickerStatusLeft" } }
+  if opened then hint = "" end
+  if hint ~= "" then row[#row + 1] = { hint, "PickerChipNav" } end
+  local gap = width - 2 * pad - cells(title) - cells(hint) - cells(context)
+  row[#row + 1] = { string.rep(" ", gap) }
+  row[#row + 1] = { context, "PickerStatusDim" }
+  local output = {}
+  for i = 1, rows do output[i] = i == math.ceil(rows / 2) and row or {} end
+  return output, overflow
+end
+
+---Return one list of virtual text chunks per header row and a boolean that
+---tells the caller when to include the full heading in the detail view.
+---Width is the full outer width of the picker, before horizontal padding.
+function M.layout(heading, context, width, rows)
+  local text, context, pad, inner, room = measure(heading, context, width)
   local lines = {}
   for i = 1, rows do
     local last = i == rows
@@ -96,8 +144,13 @@ function M.layout(heading, context, width, rows)
   return output, text ~= ""
 end
 
-function M.render(buf, ns, status, width, rows)
-  local chunks, overflow = M.layout(status.heading, status.context, width, rows)
+function M.render(buf, ns, status, width, rows, key, opened)
+  local chunks, overflow
+  if status.question then
+    chunks, overflow = summary(status, width, rows, key, opened)
+  else
+    chunks, overflow = M.layout(status.heading, status.context, width, rows)
+  end
   vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   for row, line in ipairs(chunks) do
     if #line > 0 then

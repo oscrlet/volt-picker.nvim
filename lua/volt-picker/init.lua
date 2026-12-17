@@ -2176,6 +2176,7 @@ function M.select(items, opts, on_choice)
       preview    = layout.preview or false,
       presentation = layout.presentation,
       presentation_keys = layout.presentation_keys,
+      on_presentation_change = layout.on_presentation_change,
       confirm_inline = layout.confirm_inline,
       format     = layout.format or function(e) return { { e.text or "", "PickerFile" } } end,
       on_confirm = function(e, close_fn)
