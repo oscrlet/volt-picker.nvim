@@ -87,4 +87,27 @@ keys("<CR><Esc>")
 assert(vim.bo.filetype == "volt-input" and api.nvim_get_current_line() == "")
 short()
 assert(#api.nvim_list_wins() == 1)
+-- Without fixed dimensions or a reserved rail, follow the picker defaults.
+-- Resizing an expanded rail must never cover the field.
+resize(180, 36)
+local standard = require("volt-picker.ui").new({ status = status })
+local close = picker.input({
+  preview_text = label, status = status, mode = "buffer",
+  hints = { placement = "left", toggle_key = "<C-h>", items = { { key = "<C-g>", label = "Preview" } } },
+}, function() end)
+local function window(group)
+  for _, win in ipairs(api.nvim_list_wins()) do
+    if vim.wo[win].winhl:find("Normal:Picker" .. group, 1, true) then return win end
+  end
+end
+local pane = inspect(assert(window("PreviewBg")))
+assert(pane.height + 2 == standard.height and pane.width == standard.right_w)
+local initial = #api.nvim_list_wins()
+keys("<Esc><C-h><C-h>")
+assert(#api.nvim_list_wins() == initial + 2, "missing rail header or body")
+resize(60, 18)
+resize(180, 36)
+assert(#api.nvim_list_wins() == initial, "rail must collapse when it no longer fits")
+close()
+assert(api.nvim_get_current_win() == origin)
 print("PASS: Volt segmented previews")

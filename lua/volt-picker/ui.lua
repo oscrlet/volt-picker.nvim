@@ -629,6 +629,10 @@ local function width_cap(hints)
   return cap
 end
 
+local function picker_width(preferred, hints)
+  return math.min(preferred or math.max(120, math.floor(vim.o.columns * 0.8)), width_cap(hints))
+end
+
 local function has_heading(self)
   local status = self._status_current or self._status_initial
   return type(status) == "table" and type(status.heading) == "string"
@@ -669,10 +673,17 @@ end
 
 -- A follow-up editor keeps the source overlay's title in place, even when
 -- the number of rows of text in the answer changes.
-function M.input_geometry(opts)
+function M.input_geometry(opts, chrome)
   local rows = status_rows(opts.status or opts, opts.hints)
-  local width = math.min(opts.width or 76, width_cap(opts.hints))
-  local height = picker_height(opts.height or 12, "overlay", 3, rows)
+  -- Editors sharing a picker header follow its responsive dimensions.
+  -- Standalone prompts retain their compact defaults.
+  local width, requested
+  if chrome then
+    width, requested = picker_width(chrome.preferred_width, opts.hints), chrome.preferred_height
+  else
+    width, requested = math.min(opts.width or 76, width_cap(opts.hints)), opts.height or 12
+  end
+  local height = picker_height(requested, "overlay", 3, rows)
   local row = math.max(0, body_row(height, rows) - rows)
   return {
     row = row, col = picker_origin_col({ total_width = width, _hints_initial = opts.hints }), width = width, rows = rows,
@@ -685,14 +696,10 @@ function M.new(opts)
   opts = opts or {}
   local origin_row = type(opts.origin) == "table" and tonumber(opts.origin.row) or nil
   local origin_col = type(opts.origin) == "table" and tonumber(opts.origin.col) or nil
-  local screen_w_cap = width_cap(opts.hints)
   -- Layout sources: opts (per-call) > config.layout (setup) > computed default.
   local cfg_w = opt("layout.width",  nil)
   local cfg_h = opt("layout.height", nil)
-  local total_width = math.min(
-    opts.width or cfg_w or math.max(120, math.floor(vim.o.columns * 0.8)),
-    screen_w_cap
-  )
+  local total_width = picker_width(opts.width or cfg_w, opts.hints)
   local presentation = normalize_presentation(opts,
     (opts.preview ~= false) and (opt("layout.preview", true) ~= false))
   local row_height = presentation.list_density == "compact" and 1 or 3
@@ -2716,9 +2723,7 @@ function UI:_install_input_autocmds()
         if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then return end
         self.responsive_mode = self.presentation.form == "drawer" and "single"
             or responsive_mode(vim.o.columns)
-        local cap = width_cap(self._hints_initial)
-        self.total_width = math.min(
-          self.preferred_width or math.max(120, math.floor(vim.o.columns * 0.8)), cap)
+        self.total_width = picker_width(self.preferred_width, self._hints_initial)
         if self.preview_text and self.presentation.focus == "list" and self.responsive_mode == "dual" then
           self.presentation.preview_visible = self._wide_visible ~= false
         end
@@ -3160,7 +3165,8 @@ function UI:cycle_hint_state()
   local next_state = ({ hidden = "compact", compact = "expanded", expanded = "hidden" })
     [self.hint_state or "hidden"] or "hidden"
   if self:set_hint_state(next_state) then return true end
-  if next_state == "expanded" and self._hints_initial and self._hints_initial.reserve then return self:set_hint_state("hidden") end
+  -- When only the compact rail fits, the next toggle must still close it.
+  if next_state == "expanded" then return self:set_hint_state("hidden") end
   return false
 end
 
@@ -3206,9 +3212,7 @@ function UI:_sync_rail()
     hints.items = hints.items_for(self.responsive_mode == "dual" and self.preview_enabled,
       self.presentation.focus == "preview")
   end
-  if hints.initial_state == nil and self.hint_state ~= "hidden" then
-    self:_render_hint_rail(self.hint_state == "expanded")
-  elseif self.hint_state ~= "hidden" and not self:set_hint_state(self.hint_state) then
+  if self.hint_state ~= "hidden" and not self:set_hint_state(self.hint_state) then
     self:set_hint_state("compact")
   end
 end

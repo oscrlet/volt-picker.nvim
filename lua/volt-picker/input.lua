@@ -133,7 +133,7 @@ function M.open(opts, callback)
 
   local function reflow()
     if done then return end
-    layout = ui.input_geometry(opts)
+    layout = ui.input_geometry(opts, chrome)
     local g = layout
     local body = g.row + g.rows + 1
     local side = opts.preview_text and g.dual and (visible or reading ~= nil)
