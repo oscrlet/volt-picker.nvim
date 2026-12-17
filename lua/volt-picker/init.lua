@@ -558,6 +558,7 @@ local function build_session(source, opts)
     source_root = opts.source_root,
     presentation = opts.presentation
       or (type(opts.snapshot) == "table" and opts.snapshot.presentation or nil),
+    preview_text = opts.preview_text,
     presentation_keys = opts.presentation_keys,
     on_presentation_change = opts.on_presentation_change,
     on_presentation_action = opts.on_presentation_action,
@@ -2172,6 +2173,8 @@ function M.select(items, opts, on_choice)
       width      = layout.width,
       height     = layout.height or (layout.max_items and 6 + 3 * math.min(#entries, layout.max_items)),
       status     = layout.status,
+      hints      = layout.hints,
+      preview_text = layout.preview_text,
       items      = entries,
       preview    = layout.preview or false,
       presentation = layout.presentation,
@@ -2192,7 +2195,7 @@ function M.select(items, opts, on_choice)
       end,
     })
     M._last_select = handle
-    if layout.continuation then
+    if layout.continuation and handle.ui.presentation.focus ~= "preview" then
       require("volt-picker.surface").enter_input(handle.ui.input_win, true)
     end
   end

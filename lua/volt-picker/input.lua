@@ -44,13 +44,21 @@ end
 function M.open(opts, callback)
   opts = opts or {}
   opts = vim.tbl_extend("keep", opts, { heading = opts.prompt or "", rows = 3 })
-  if opts.question then
+  if opts.preview_text then
     opts.preview_key = opts.preview_key or "<C-p>"
     opts.focus_key = opts.focus_key or "<C-n>"
   end
   local multiline = opts.mode == "buffer"
   local origin = api.nvim_get_current_win()
-  local title = pane("PickerChromeSurface", 75)
+  local chrome = opts.status and ui.new(opts)
+  local title = not chrome and pane("PickerChromeSurface", 75)
+  local function rail(target)
+    local toggle = opts.hints and opts.hints.toggle_key
+    if chrome and toggle and toggle ~= "" then
+      vim.keymap.set({ "n", "i" }, toggle, function() chrome:cycle_hint_state() end,
+        { buffer = target, silent = true, nowait = true })
+    end
+  end
   local frame = pane("PickerInputBg", 76)
   local editor = pane("PickerInputBg", 77, true)
   local buf = editor.buf
@@ -64,6 +72,7 @@ function M.open(opts, callback)
     local current = api.nvim_get_current_win()
     local owned = current == editor.win or (preview and current == preview.win)
     if owned then vim.cmd("stopinsert") end
+    if chrome then chrome:close_editor() end
     close(preview)
     close(editor)
     close(frame)
@@ -96,10 +105,11 @@ function M.open(opts, callback)
 
   -- Visibility belongs to this field. Reading temporarily owns focus and
   -- is independent of the wide-screen preference that survives a resize.
-  local visible, reading, overflow = opts.preview_visible ~= false, nil, false
+  local visible, reading = opts.preview_visible ~= false, nil
   local back, toggle
   local function new_preview()
     local view = pane("PickerPreviewBg", 78, true)
+    rail(view.buf)
     local keys = { buffer = view.buf, silent = true, nowait = true }
     for _, key in ipairs({ "q", "<Esc>", opts.focus_key }) do
       vim.keymap.set("n", key, back, keys)
@@ -113,7 +123,7 @@ function M.open(opts, callback)
         vim.cmd("normal! " .. math.max(1, api.nvim_win_get_height(view.win) - 2) .. motion)
       end, keys)
     end
-    if not opts.question then
+    if not opts.preview_text then
       local lines = vim.split(opts.heading:gsub("\r\n", "\n"), "\n", { plain = true })
       api.nvim_buf_set_lines(view.buf, 0, -1, false, lines)
       vim.bo[view.buf].modifiable, vim.bo[view.buf].readonly = false, true
@@ -126,18 +136,20 @@ function M.open(opts, callback)
     layout = ui.input_geometry(opts)
     local g = layout
     local body = g.row + g.rows + 1
-    overflow = heading.overflows(opts, g.width)
-    local side = opts.question and g.dual and visible and (overflow or reading ~= nil)
+    local side = opts.preview_text and g.dual and (visible or reading ~= nil)
     local opened = reading ~= nil or side
-    local left, right = ui.pane_widths(g.width, side)
-    api.nvim_buf_set_lines(title.buf, 0, -1, false, vim.fn["repeat"]({ "" }, g.rows))
-    place(title, g.row, g.col, g.width, g.rows)
-    overflow = heading.render(title.buf, ns, opts, g.width, g.rows, opts.preview_key, opened)
+    local left, right = ui.pane_widths(g.width, side, opts.allocation)
+    local overflow
+    if title then
+      api.nvim_buf_set_lines(title.buf, 0, -1, false, vim.fn["repeat"]({ "" }, g.rows))
+      place(title, g.row, g.col, g.width, g.rows)
+      overflow = heading.render(title.buf, ns, opts, g.width, g.rows)
+    end
     local h = editor.win and api.nvim_win_get_height(editor.win) or 1
     place(frame, body, g.col, left, h + 2, border)
     place(editor, body + 2, g.col + 3, left - 4, h)
     fit()
-    if opts.preview_key and not opts.question then
+    if opts.preview_key and not opts.preview_text then
       local footer = overflow and (" " .. heading.key_label(opts.preview_key) .. "  Question ") or ""
       api.nvim_win_set_config(frame.win, { footer = footer, footer_pos = "right" })
     end
@@ -145,19 +157,20 @@ function M.open(opts, callback)
       local old = preview
       preview = nil
       close(old)
+      if chrome then chrome:sync_editor(frame.win, nil, g, false) end
       return
     end
     preview = preview or new_preview()
-    local height = opts.question and g.height or g.available
+    local height = opts.preview_text and g.height or g.available
     place(preview, body, side and g.col + left + 4 or g.col,
       side and right or left, height - 2, border, true)
-    if opts.question then
+    if opts.preview_text then
       api.nvim_win_set_config(preview.win, { focusable = reading ~= nil })
-      require("volt-picker.question").render(preview.win, preview.buf, opts.heading, nil,
-        { toggle_preview = opts.preview_key, toggle_focus = opts.focus_key }, reading ~= nil)
+      require("volt-picker.sections").render(preview.win, preview.buf, opts.preview_text, nil, reading ~= nil)
     else
       vim.wo[preview.win].signcolumn = "yes:1"
     end
+    if chrome then chrome:sync_editor(frame.win, preview.win, g, reading ~= nil) end
   end
 
   back = function()
@@ -173,18 +186,16 @@ function M.open(opts, callback)
     end
   end
 
-  local function read()
+  local function read(initial)
     if reading then return back() end
-    if opts.question and not overflow then return end
-    reading = { insert = api.nvim_get_mode().mode:sub(1, 1) == "i", view = vim.fn.winsaveview() }
+    reading = { insert = initial or api.nvim_get_mode().mode:sub(1, 1) == "i", view = vim.fn.winsaveview() }
     vim.cmd("stopinsert")
     reflow()
     api.nvim_set_current_win(preview.win)
   end
 
   toggle = function()
-    if not opts.question or not layout.dual then return read() end
-    if not overflow and not reading then return end
+    if not opts.preview_text or not layout.dual then return read() end
     visible = not visible
     if reading then return back() end
     reflow()
@@ -207,6 +218,7 @@ function M.open(opts, callback)
     if opts.default then api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(opts.default, "\n", { plain = true })) end
     bo.modified = false
     reflow()
+    rail(buf)
     local keys = { buffer = buf, silent = true, nowait = true }
     vim.keymap.set({ "n", "i" }, "<C-s>", submit, keys)
     vim.keymap.set("n", "q", cancel, keys)
@@ -249,7 +261,7 @@ function M.open(opts, callback)
     api.nvim_create_autocmd("BufWipeout", { group = group, buffer = buf, callback = function() vim.schedule(cancel) end })
     api.nvim_create_autocmd("WinClosed", { group = group, callback = function(event)
       local win = tonumber(event.match)
-      if win == editor.win or win == frame.win or win == title.win then vim.schedule(cancel)
+      if win == editor.win or win == frame.win or (title and win == title.win) or (chrome and win == chrome.status_left_win) then vim.schedule(cancel)
       elseif preview and win == preview.win then
         preview, visible = nil, false
         vim.schedule(function()
@@ -258,7 +270,11 @@ function M.open(opts, callback)
       end
     end })
     api.nvim_win_set_cursor(editor.win, { api.nvim_buf_line_count(buf), 0 })
-    surface.enter_input(editor.win, true)
+    if opts.preview_text and not layout.dual and opts.narrow_focus == "preview" then
+      read(true)
+    else
+      surface.enter_input(editor.win, true)
+    end
   end
   local ok, err = pcall(open)
   if not ok then cancel(); error(err) end

@@ -1,22 +1,10 @@
--- Read-only question and choice detail shared by select and input. No
--- request state lives here. Only a focused reader needs the entire document.
+-- A stable introduction followed by the selected item. Focus reveals both in full.
 local api = vim.api
 local heading = require("volt-picker.heading")
-local ns = api.nvim_create_namespace("volt_question")
+local ns = api.nvim_create_namespace("volt_sections")
 local M = {}
 
-local function bar(width, label, keys, focused)
-  keys = keys or {}
-  local action = keys.toggle_preview and heading.key_label(keys.toggle_preview) .. " Hide" or ""
-  if focused then action = "Esc  Back" end
-  local read = heading.key_label(keys.toggle_focus) .. " Read  "
-  local room = width - #label - 6
-  if keys.toggle_focus and not focused and #action + #read <= room then action = read .. action end
-  if #action > room then action = "" end
-  return "  %#PickerChipNav#" .. label:gsub("%%", "%%%%") .. "%=" .. action:gsub("%%", "%%%%") .. "  "
-end
-
-function M.render(win, buf, question, choice, keys, focused)
+function M.render(win, buf, intro, detail, focused)
   local width, height = api.nvim_win_get_width(win), api.nvim_win_get_height(win)
   local wo = vim.wo[win]
   local border = focused and "PickerPreviewBorderFocus" or "PickerPreviewBorder"
@@ -24,9 +12,7 @@ function M.render(win, buf, question, choice, keys, focused)
     .. ",SignColumn:PickerPreviewBg,WinBar:PickerPreviewBg,WinBarNC:PickerPreviewBg"
   wo.signcolumn, wo.wrap, wo.linebreak, wo.breakindent = "yes:1", true, false, false
   wo.smoothscroll, wo.scrolloff, wo.list, wo.showbreak = true, 0, false, ""
-  local option = choice and choice.title or "Option"
-  local title = question and "Question" or option
-  wo.winbar = bar(width, title, keys, focused)
+  wo.winbar = ""
   wo.fillchars = "eob: ,lastline:."
 
   -- Pad a soft wrap to the next display row without inserting spaces or
@@ -55,17 +41,15 @@ function M.render(win, buf, question, choice, keys, focused)
       lines[#lines + 1] = line
     end
   end
-  -- Allow room for the bar, two blank rows, a gap and a three-row
-  -- choice summary. A shorter question leaves more space for the choice.
-  if question then append(question, choice and height - 7) end
-  local question_rows = #lines - 1 + #pads
-  if choice then
-    if question then
-      lines[#lines + 1] = ""
+  -- Leave a gap, a section label and three rows of detail on short grids.
+  append(intro, detail and height - 6)
+  if detail then
+    lines[#lines + 1] = ""
+    if detail.title then
       section = #lines
-      lines[section + 1] = option
+      lines[section + 1] = detail.title
     end
-    append(choice.text, question and height - 5 - question_rows)
+    append(detail.text, height - #lines - #pads - 1)
   end
   local bo = vim.bo[buf]
   bo.readonly, bo.modifiable = false, true
@@ -79,7 +63,7 @@ function M.render(win, buf, question, choice, keys, focused)
   end
   if section then
     api.nvim_buf_set_extmark(buf, ns, section, 0, {
-      end_col = #option, hl_group = "PickerChipNav",
+      end_col = #detail.title, hl_group = "PickerChipNav",
     })
   end
   api.nvim_win_set_cursor(win, { 1, 0 })

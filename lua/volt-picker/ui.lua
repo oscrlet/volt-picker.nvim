@@ -622,13 +622,11 @@ local function usable_height()
   return vim.o.lines - math.max(1, vim.o.cmdheight) - status
 end
 
-local function question_status(self)
-  local status = self._status_current or self._status_initial
-  if type(status) == "table" and status.question then return status end
-end
-
-local function needs_preview(status, width)
-  return (status.choice_width or 0) > width or heading.overflows(status, width)
+-- Opt-in space for a compact rail. Very small grids prioritize the body.
+local function width_cap(hints)
+  local cap = screen_width_cap(vim.o.columns)
+  if hints and hints.reserve then cap = cap - left_hint_reserve(hints, cap, 40) end
+  return cap
 end
 
 local function has_heading(self)
@@ -672,12 +670,12 @@ end
 -- A follow-up editor keeps the source overlay's title in place, even when
 -- the number of rows of text in the answer changes.
 function M.input_geometry(opts)
-  local rows = status_rows(opts)
-  local width = math.min(opts.width or 76, screen_width_cap(vim.o.columns))
+  local rows = status_rows(opts.status or opts, opts.hints)
+  local width = math.min(opts.width or 76, width_cap(opts.hints))
   local height = picker_height(opts.height or 12, "overlay", 3, rows)
   local row = math.max(0, body_row(height, rows) - rows)
   return {
-    row = row, col = math.floor((vim.o.columns - width) / 2), width = width, rows = rows,
+    row = row, col = picker_origin_col({ total_width = width, _hints_initial = opts.hints }), width = width, rows = rows,
     available = math.max(1, usable_height() - row - rows - 1),
     height = height, dual = responsive_mode(vim.o.columns) == "dual",
   }
@@ -687,7 +685,7 @@ function M.new(opts)
   opts = opts or {}
   local origin_row = type(opts.origin) == "table" and tonumber(opts.origin.row) or nil
   local origin_col = type(opts.origin) == "table" and tonumber(opts.origin.col) or nil
-  local screen_w_cap = screen_width_cap(vim.o.columns)
+  local screen_w_cap = width_cap(opts.hints)
   -- Layout sources: opts (per-call) > config.layout (setup) > computed default.
   local cfg_w = opt("layout.width",  nil)
   local cfg_h = opt("layout.height", nil)
@@ -714,10 +712,6 @@ function M.new(opts)
   if mode ~= "dual" and presentation.preview_visible and type(opts.presentation) == "table"
       and opts.presentation.narrow_focus == "preview" then
     presentation.focus = "preview"
-  end
-  local choice_detail = presentation.preview_visible
-  if type(opts.status) == "table" and opts.status.question and needs_preview(opts.status, total_width) then
-    presentation.preview_visible = true
   end
   local preview_enabled = presentation.preview_visible and mode == "dual"
   if type(opts.presentation) ~= "table" and opts.preview == false then preview_enabled = false end
@@ -765,7 +759,8 @@ function M.new(opts)
     origin         = origin_row and origin_col
       and { row = origin_row, col = origin_col } or nil,
     presentation   = presentation,
-    choice_detail = choice_detail,
+    preview_text = opts.preview_text,
+    _wide_visible = presentation.preview_visible,
     responsive_mode = mode,
     responsive_enabled = type(opts.presentation) == "table",
     presentation_keys = opts.presentation_keys,
@@ -950,7 +945,9 @@ function UI:_install_preview_buffer_keymaps()
   if not (self.preview_buf and api.nvim_buf_is_valid(self.preview_buf)) then return end
   local opts = { buffer = self.preview_buf, nowait = true, silent = true }
   local nav = require('volt-picker.config').get().navigation
-  if question_status(self) then
+  if self.preview_text then
+    local key = self._hints_initial and self._hints_initial.toggle_key
+    if key then vim.keymap.set("n", key, function() self:cycle_hint_state() end, opts) end
     vim.keymap.set("n", "<CR>", "<Nop>", opts)
     vim.keymap.set("n", "q", function() self:focus_list() end, opts)
   end
@@ -1071,6 +1068,10 @@ function UI:_sync_presentation_context()
 end
 
 function UI:_dispatch_presentation_action(action)
+  if self.preview_text and (action == "toggle_focus" or action == "cycle_allocation")
+      and (self.responsive_mode ~= "dual" or not self.preview_enabled) then
+    return false
+  end
   if self._on_presentation_action and ROUTER_OWNED_ACTIONS[action] then
     local ok, response = pcall(
       self._on_presentation_action, action, self:_presentation_context())
@@ -1164,7 +1165,7 @@ function UI:_preview_identity(item)
 end
 
 function UI:_update_preview_chrome(item)
-  if question_status(self) then return end -- shared reader owns the winbar
+  if self.preview_text then return end -- section renderer owns the border
   if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then return end
   local focused = self.presentation.focus == "preview"
   vim.wo[self.preview_win].winhl = table.concat({
@@ -1211,7 +1212,7 @@ function UI:_reflow_presentation()
   else
     local preview_width = single_preview and left_w or right_w
     local preview_col = single_preview and origin_col or (origin_col + left_w + 4)
-    local list_only = single_preview and not question_status(self)
+    local list_only = single_preview and not self.preview_text
     local preview_row = list_only and list_row or input_row
     local preview_height = list_only and self.list_content_h or math.max(1, self.height - 2)
     if not (self.preview_win and api.nvim_win_is_valid(self.preview_win)) then
@@ -1304,7 +1305,7 @@ function UI:toggle_preview()
     end
     return self:set_presentation({ preview_visible = true, focus = "preview" })
   end
-  if question_status(self) then self._question_visible = not self.presentation.preview_visible end
+  if self.preview_text then self._wide_visible = not self.presentation.preview_visible end
   return self:set_presentation({ preview_visible = not self.presentation.preview_visible })
 end
 
@@ -1825,15 +1826,9 @@ end
 -- ─── Redraw ───────────────────────────────────────────────────────────────────
 
 local function preview_hint(self)
-  local question = question_status(self)
-  if question and (self.preview_enabled or heading.overflows(question, self.total_width)) then return end
-  if self.preview_src ~= "text" or not self.presentation.preview_available or not self.presentation_keys then return end
-  if question then
-    if not self.choice_detail and not needs_preview(question, self.total_width) then return end
-  else
-    if self.responsive_mode == "dual" then return end
-    if not self.presentation.preview_visible and self.total_width >= (self.preferred_width or 0) then return end
-  end
+  if self.preview_text or self.preview_src ~= "text" or not self.presentation.preview_available or not self.presentation_keys then return end
+  if self.responsive_mode == "dual" then return end
+  if not self.presentation.preview_visible and self.total_width >= (self.preferred_width or 0) then return end
   local key = self.presentation_keys.toggle_preview
   if type(key) ~= "string" or key == "" then return end
   local hint = self.presentation.focus == "preview" and "Esc  Back" or
@@ -2466,10 +2461,9 @@ end
 local function render_text_preview(self, item)
   local buf, win = self.preview_buf, self.preview_win
   if not (buf and api.nvim_buf_is_valid(buf) and win and api.nvim_win_is_valid(win)) then return end
-  local status = question_status(self)
-  if status then
-    return require("volt-picker.question").render(win, buf, self._heading_overflow and status.heading,
-      item and item.preview, self.presentation_keys, self.presentation.focus == "preview")
+  if self.preview_text then
+    return require("volt-picker.sections").render(win, buf, self.preview_text,
+      item and item.preview, self.presentation.focus == "preview")
   end
   local text = item and item.preview and item.preview.text or ""
   if self._heading_overflow then text = text .. "\n\n" .. self._status_current.heading end
@@ -2722,14 +2716,11 @@ function UI:_install_input_autocmds()
         if not (self.input_win and api.nvim_win_is_valid(self.input_win)) then return end
         self.responsive_mode = self.presentation.form == "drawer" and "single"
             or responsive_mode(vim.o.columns)
-        local cap = screen_width_cap(vim.o.columns)
+        local cap = width_cap(self._hints_initial)
         self.total_width = math.min(
           self.preferred_width or math.max(120, math.floor(vim.o.columns * 0.8)), cap)
-        local status = question_status(self)
-        if status and self.presentation.focus == "list" then
-          local visible = self._question_visible
-          if visible == nil then visible = self.choice_detail or needs_preview(status, self.total_width) end
-          self.presentation.preview_visible = visible
+        if self.preview_text and self.presentation.focus == "list" and self.responsive_mode == "dual" then
+          self.presentation.preview_visible = self._wide_visible ~= false
         end
         self:_resize_status()
         self:_reflow_presentation()
@@ -3076,11 +3067,12 @@ function UI:_render_hint_rail(expanded)
     vim.wo[self.hint_win].winblend = 0
   end
   local input_pos = api.nvim_win_get_position(self.input_win)
-  local list_pos = api.nvim_win_get_position(self.list_win)
-  local list_cfg = api.nvim_win_get_config(self.list_win)
-  local height = math.max(1, (list_cfg.height or 1) + body_pad * 2)
+  -- An editor has no list. Anchor its rail to the same grid as a picker.
+  local row = self.list_win and api.nvim_win_get_position(self.list_win)[1] or input_pos[1] + 4
+  local content = self.list_win and api.nvim_win_get_height(self.list_win) or self.list_content_h
+  local height = math.max(1, content + body_pad * 2)
   api.nvim_win_set_config(self.hint_win, {
-    relative = "editor", row = list_pos[1],
+    relative = "editor", row = row,
     col = math.max(0,
       input_pos[2] - width - hint_picker_gap(self._hints_initial)),
     width = width, height = height, style = "minimal",
@@ -3167,7 +3159,9 @@ end
 function UI:cycle_hint_state()
   local next_state = ({ hidden = "compact", compact = "expanded", expanded = "hidden" })
     [self.hint_state or "hidden"] or "hidden"
-  return self:set_hint_state(next_state)
+  if self:set_hint_state(next_state) then return true end
+  if next_state == "expanded" and self._hints_initial and self._hints_initial.reserve then return self:set_hint_state("hidden") end
+  return false
 end
 
 -- Compatibility name retained for Router configs that already bind this
@@ -3205,11 +3199,26 @@ function UI:update_hints(hints)
   return true
 end
 
+function UI:_sync_rail()
+  local hints = self._hints_initial
+  if not (hints and hints.placement == "left") then return end
+  if hints.items_for then
+    hints.items = hints.items_for(self.responsive_mode == "dual" and self.preview_enabled,
+      self.presentation.focus == "preview")
+  end
+  if hints.initial_state == nil and self.hint_state ~= "hidden" then
+    self:_render_hint_rail(self.hint_state == "expanded")
+  elseif self.hint_state ~= "hidden" and not self:set_hint_state(self.hint_state) then
+    self:set_hint_state("compact")
+  end
+end
+
 function UI:_open_hint_bar()
   local hints = self._hints_initial
   if hints and hints.placement == "left" and self.input_win then
-    self.hint_state = "hidden"
+    self.hint_state = hints.initial_state or "hidden"
     self.hint_labels_visible = false
+    self:_sync_rail()
     return
   end
   if not hints or (hints.placement ~= "bottom" and hints.placement ~= "top")
@@ -3489,7 +3498,7 @@ local function render_pills(
   end
 
   local active = emphasis and #items or nil  -- last pill is "current"
-  local lead = (align == "right") and math.max(0, width - content_w) or 0
+  local lead = (align == "right") and math.max(0, (cfg.width or width) - content_w) or 0
   local function surface_hl(index, item)
     local is_active = (active == nil) or (index == active)
     return item.emphasis == "focus" and "PickerHintFocus"
@@ -3551,8 +3560,7 @@ function UI:set_status(segments)
   if has_heading(self) then
     local buf, ns = self.status_left_buf, self.status_left_ns
     if not (buf and api.nvim_buf_is_valid(buf)) then return end
-    self._heading_overflow = heading.render(buf, ns, segments, self.total_width, self.status_rows,
-      self.presentation_keys and self.presentation_keys.toggle_preview, self.preview_enabled)
+    self._heading_overflow = heading.render(buf, ns, segments, self.total_width, self.status_rows)
     return
   end
   local aspect = self._hints_initial and tonumber(self._hints_initial.cell_aspect) or nil
@@ -3563,10 +3571,14 @@ function UI:set_status(segments)
   render_pills(self.status_left_buf,  self.status_left_ns,  self.status_left_win,
     as_list(segments.left), "PickerStatusLeft", "left", true, aspect,
     self.input_lead + query_frame_inset)
+  local right_width = self.status_right_win and api.nvim_win_is_valid(self.status_right_win)
+      and api.nvim_win_get_width(self.status_right_win) or 0
+  -- Keep an explicit pane label visible even with a long project path.
+  local scope_limit = segments.preview_label and math.max(0, right_width - strw(segments.preview_label) - 7)
   local scope_width = render_pills(
     self.status_right_buf, self.status_right_ns, self.status_right_win,
     as_list(segments.right), "PickerStatusRight", "right", false, aspect,
-    nil, nil, 100)
+    nil, scope_limit, 100)
 
   self.status_preview_ns = self.status_preview_ns
     or api.nvim_create_namespace("picker_ui_status_preview")
@@ -3576,17 +3588,13 @@ function UI:set_status(segments)
       and self.presentation.preview_visible then
     preview_context = {
       {
-        value = self:_preview_identity(self:get_selected()),
+        value = segments.preview_label or self:_preview_identity(self:get_selected()),
         kind = "nav",
         emphasis = self.presentation.focus == "preview" and "focus" or nil,
       },
     }
   end
-  local right_cfg = self.status_right_win
-      and api.nvim_win_is_valid(self.status_right_win)
-      and api.nvim_win_get_config(self.status_right_win) or {}
-  local context_width = math.max(0,
-    (right_cfg.width or 0) - scope_width - (scope_width > 0 and 1 or 0))
+  local context_width = math.max(0, right_width - scope_width - (scope_width > 0 and 1 or 0))
   render_pills(
     self.status_right_buf, self.status_preview_ns, self.status_right_win,
     preview_context, "PickerPreviewHeader", "left", false, aspect,
@@ -3627,9 +3635,31 @@ function UI:_reflow_chrome()
     self.status_right_win, self.status_right_buf, self.status_right_ns = nil, nil, nil
   end
   if self._status_current then self:set_status(self._status_current) end
-  if self.hint_state == "compact" or self.hint_state == "expanded" then
-    self:_render_hint_rail(self.hint_state == "expanded")
+  self:_sync_rail()
+end
+
+-- Attach the normal segmented header and rail to an editor's own windows.
+-- The editor retains ownership of its buffer, keymaps and preview lifetime.
+function UI:sync_editor(frame, preview, geometry, focused)
+  self.input_win, self.preview_win = frame, preview
+  self.total_width, self.status_rows = geometry.width, geometry.rows
+  self.height, self.list_content_h = geometry.height, geometry.height - 6
+  self.responsive_mode = geometry.dual and "dual" or "single"
+  self.preview_enabled = preview ~= nil
+  self.presentation.preview_visible = self.preview_enabled
+  self.presentation.focus = focused and "preview" or "list"
+  if not self.status_left_win then
+    self:_open_status_bar()
+    self:set_status(self._status_initial)
+    self:_open_hint_bar()
+  else
+    self:_reflow_chrome()
   end
+end
+
+function UI:close_editor()
+  self:_close_hint_bar()
+  self:_close_status_bar()
 end
 
 --- Fine-grained layout reconciliation for in-place picker refresh

@@ -1,7 +1,6 @@
--- Single-line questions share a reader and grid across select and input.
+-- Static preview text shares the normal segmented header and hint rail.
 local api = vim.api
 local picker = require("volt-picker")
-local heading = require("volt-picker.heading")
 local function keys(s) api.nvim_feedkeys(vim.keycode(s), "mtx", false) end
 local function resize(width, height)
   vim.o.columns, vim.o.lines = width, height
@@ -10,24 +9,9 @@ end
 
 local label = "恢复上次打开的对话吗？"
 local question = ("Keep all edits? 选择后保留 é 和 100% 的原文。\n"):rep(8) .. "Question end"
-local status = { heading = question, context = "alpha · 1/2", question = true }
-local ns = api.nvim_create_namespace("volt_test_question")
-local buf = api.nvim_create_buf(false, true)
-api.nvim_buf_set_lines(buf, 0, -1, false, { "", "", "" })
-local function title(width, opened)
-  assert(heading.render(buf, ns, status, width, 3, "<C-g>", opened))
-  local marks = api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
-  assert(#marks == 1 and marks[1][2] == 1, "padding occupied")
-  local chunks = marks[1][4].virt_text
-  local line = table.concat(vim.tbl_map(function(chunk) return chunk[1] end, chunks))
-  assert(api.nvim_strwidth(line) <= width and vim.endswith(line, "1/2"))
-  assert((line:find("Ctrl-G", 1, true) ~= nil) == not opened)
-  return chunks[2][1]
-end
-for width = 40, 134 do assert(title(width, false) == title(width, true)) end
-assert(heading.overflows({ heading = "First\nSecond" }, 134))
-assert(not heading.overflows({ heading = "First\n" }, 134))
-api.nvim_buf_delete(buf, { force = true })
+local status = { left = { "Form", "1/2" }, right = "alpha", preview_label = "Details", rows = 3 }
+local hints = { placement = "left", toggle_key = "<C-h>", initial_state = "compact",
+  reserve = true, items = { { key = "<C-g>", label = "Show" } } }
 
 local origin = api.nvim_get_current_win()
 api.nvim_set_current_line("source")
@@ -37,8 +21,8 @@ picker.select({ "Only option" }, {
   volt = function(entries)
     entries[1].preview = { title = "Option 01", text = "Long description" }
     return {
-      status = status, preview = "text", width = 134, height = 18,
-      presentation = { preview_visible = false },
+      status = status, preview = "text", preview_text = question, hints = hints, width = 116, height = 18,
+      presentation = { preview_visible = true },
       presentation_keys = { toggle_preview = "<C-g>", toggle_focus = "<C-b>" },
     }
   end,
@@ -47,10 +31,17 @@ assert(vim.wait(1000, function() return picker._last_select and picker._last_sel
 local ui = picker._last_select.ui
 local function inspect(win)
   local wo = vim.wo[win]
-  assert(wo.winbar:find("Ctrl-G Hide", 1, true) and wo.winbar:find("Ctrl-B Read", 1, true))
+  assert(wo.winbar == "" and wo.wrap)
   return api.nvim_win_get_config(win)
 end
 local side = inspect(ui.preview_win)
+assert(ui.status_left_win and ui.status_right_win and ui.hint_state == "compact")
+keys("<C-h>")
+assert(ui.hint_state == "expanded")
+keys("<C-h>")
+assert(ui.hint_state == "hidden")
+keys("<C-h>")
+assert(ui.hint_state == "compact")
 keys("<C-b><CR>")
 assert(api.nvim_get_current_win() == ui.preview_win and not chosen)
 assert(table.concat(api.nvim_buf_get_lines(ui.preview_buf, 0, -1, false), "\n"):find(question, 1, true))
@@ -67,8 +58,8 @@ assert(vim.wait(500, function() return chosen == "Only option" end))
 
 local received
 local cancel = picker.input({
-  question = true, mode = "buffer", heading = question, context = status.context,
-  width = 134, height = 18, preview_visible = false, preview_key = "<C-g>", focus_key = "<C-b>",
+  preview_text = question, mode = "buffer", status = status, hints = hints,
+  width = 116, height = 18, preview_visible = false, preview_key = "<C-g>", focus_key = "<C-b>",
 }, function(text) received = text end)
 keys("草稿<Esc><C-g>")
 local editor = api.nvim_get_current_win()
@@ -86,9 +77,14 @@ assert(not api.nvim_win_is_valid(reader) and api.nvim_get_current_line() == "草
 keys("<C-s>")
 assert(received == "草稿" and api.nvim_get_current_win() == origin)
 cancel()
-local short = picker.input({ question = true, heading = label, mode = "buffer" }, function() end)
-keys("<Esc><C-p><C-n>")
-assert(vim.bo.filetype == "volt-input" and #api.nvim_list_wins() == 4)
+resize(60, 18)
+local short = picker.input({
+  preview_text = label, status = status, hints = hints,
+  mode = "buffer", narrow_focus = "preview", height = 18,
+}, function() end)
+assert(vim.bo.readonly and api.nvim_buf_get_lines(0, 1, 2, false)[1] == label)
+keys("<CR><Esc>")
+assert(vim.bo.filetype == "volt-input" and api.nvim_get_current_line() == "")
 short()
 assert(#api.nvim_list_wins() == 1)
-print("PASS: Volt questions")
+print("PASS: Volt segmented previews")
