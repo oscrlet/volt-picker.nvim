@@ -284,6 +284,9 @@ end
 ---                      a hard resolution failure (unknown source / bad grep)
 local function populate_session(view, source, opts)
   local ui, matcher, state = view.ui, view.matcher, view.state
+  if opts.live_finder then
+    return require("volt-picker.live").bind(view, opts)
+  end
   local Finders = require("volt-picker.finders")
 
   -- ── Source resolution (was build_session 128-205) ─────────────────────
@@ -643,7 +646,7 @@ local function build_session(source, opts)
     local on_close_cb = opts_ref.current.on_close
     if on_close_cb then
       local reason = M._session and M._session._destroy_reason or nil
-      vim.schedule(function() pcall(on_close_cb, reason) end)
+      vim.schedule(function() pcall(on_close_cb, reason, view_id) end)
     end
     -- iter BL: drop the singleton so the next M.open() builds fresh.
     -- Nested sub-pickers (action menu / vim.ui.select) never published
@@ -765,7 +768,9 @@ local function build_session(source, opts)
     -- and the build/rebuild dispatch share one source of truth.
     local rd = view.refresh_dispatch
     if not rd then return end
-    if rd.custom then
+    if rd.live_finder then
+      view.on_pattern_change(ui:get_pattern())
+    elseif rd.custom then
       rd.populate_custom()
       view.on_pattern_change(ui:get_pattern())
     elseif rd.custom_finder then
@@ -1784,7 +1789,11 @@ function M.update_session(source, opts)
   -- with reused_windows==true (asserted in phase2_c2_rebuild_spec).
   local wants_live = opts.live == true and source == "grep"
   local was_live = s.opts and s.opts.live == true and s.source == "grep"
-  local is_rebuild = wants_live or was_live
+  local is_rebuild = wants_live or was_live or opts.live_finder or (s.opts and s.opts.live_finder)
+  if is_rebuild and s.state.live_timer then
+    pcall(function() s.state.live_timer:stop(); s.state.live_timer:close() end)
+    s.state.live_timer = nil
+  end
 
   -- 0. Swap opts indirection FIRST so any synchronous closure invoked
   -- during the rest of this function (e.g. an action keymap firing during
@@ -1930,6 +1939,7 @@ function M.update_session(source, opts)
   -- dispatch below — a live flip intentionally clears to an empty list while
   -- the new rg streams in (there is no "old matching set" to preserve).
   if is_rebuild then
+    s.ui.format, s.ui.snacks_format = opts.format, opts.snacks_format
     populate_session(s, source, opts)
     s.source = source
     s.opts   = opts

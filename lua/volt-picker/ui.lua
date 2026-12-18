@@ -1150,6 +1150,7 @@ function UI:_shortest_unique_identity(item)
 end
 
 function UI:_preview_identity(item)
+  if item and item.preview_title then return item.preview_title end
   local path = item and (item.file or item.path)
   if self.source_root and path then
     local root = self.source_root:gsub("/+$", "")
@@ -2128,7 +2129,7 @@ local function _preview_key(item, descriptor)
         .. ":tick:" .. tostring(ok and tick or "invalid")
     elseif descriptor.kind == "callback" then
       id = "callback:" .. tostring(descriptor.fn) .. ":"
-        .. tostring(item.idx or item.target_node or item)
+        .. tostring(item.preview_key or item.idx or item.target_node or item)
     end
   end
   id = id or item.file

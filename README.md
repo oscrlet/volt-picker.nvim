@@ -326,6 +326,10 @@ configurable, while lifecycle and action dispatch stay outside Volt.
 | `<CR>` | Confirm |
 | `<C-c>` / `<Esc>` | Close |
 
+### Live custom results
+
+Use `live_finder(pattern, publish)` on a custom source that ranks its own matches. Call `publish(items, initial_id)` on the main loop to replace the result list, including for an empty query. Stable item IDs keep the current selection across pages. Return a cancellation function to stop pending work on query change, in-place navigation or dismissal. The view ignores late publications. For callback previews, `item.preview_key` identifies the content and `item.preview_title` sets the label above it.
+
 ## Testing
 
 ```sh
