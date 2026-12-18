@@ -608,7 +608,7 @@ local function build_session(source, opts)
     win   = state.origin_win,
     buf   = vim.api.nvim_get_current_buf(),
     cwd   = vim.fn.getcwd(),
-    cword = vim.fn.expand("<cword>"),
+    cword = Finders.origin_word(state.origin_win),
     roots = opts.dirs or opts.roots or nil,
   }
 

@@ -11,10 +11,6 @@ local function check(name, ok, detail)
   else fail = fail + 1; io.write(("FAIL  %s  -- %s\n"):format(name, tostring(detail))) end
 end
 
-package.path = package.path
-  .. ";" .. vim.fn.expand("~/.config/nvim/lua/?.lua")
-  .. ";" .. vim.fn.expand("~/.config/nvim/lua/?/init.lua")
-
 local Picker = require("volt-picker")
 
 local function open(source, extra)
@@ -73,12 +69,14 @@ do
   teardown(h)
 end
 
--- ── end-to-end: git_status in this repo renders status glyph rows ──
--- (config dir is a git repo; create a dirty file so there's at least one item)
+-- Keep the Git fixture outside both the user's config and the plugin.
 do
-  local tmp = vim.fn.expand("~/.config/nvim/.iter_BH_dirty_probe")
-  vim.fn.writefile({ "probe" }, tmp)
-  local h = open("git_status")
+  local dir = vim.fn.tempname()
+  assert(vim.fn.mkdir(dir, "p") == 1)
+  vim.fn.system({ "git", "init", "-q", dir })
+  assert(vim.v.shell_error == 0)
+  vim.fn.writefile({ "probe" }, dir .. "/probe.txt")
+  local h = open("git_status", { cwd = dir })
   vim.wait(1500, function() return h and h.ui and #h.ui.matched > 0 end, 30)
   if h and h.ui and #h.ui.matched > 0 then
     local segs = h.ui:_build_item_row(h.ui.matched[1], false)
@@ -87,11 +85,10 @@ do
     txt = table.concat(txt)
     check("git_status e2e: row non-empty", #vim.trim(txt) > 0, txt)
   else
-    -- environment without git status output — don't hard-fail, just note
-    check("git_status e2e: (skipped, no items in env)", true, "no git_status items")
+    check("git_status e2e: dirty file listed", false, "no Git status rows")
   end
   teardown(h)
-  pcall(vim.fn.delete, tmp)
+  vim.fn.delete(dir, "rf")
 end
 
 -- ── regression: diagnostics finder runs without "filter (nil value)" ──

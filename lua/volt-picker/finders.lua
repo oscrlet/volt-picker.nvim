@@ -84,6 +84,17 @@ local function drive(finder_fn, on_batch, on_done, drive_opts)
   end
 end
 
+-- Neovim can raise E348 on a blank or whitespace-only origin.
+local function current_word()
+  local ok, word = pcall(vim.fn.expand, "<cword>")
+  return ok and word or ""
+end
+
+function M.origin_word(win)
+  if win == vim.api.nvim_get_current_win() then return current_word() end
+  return vim.api.nvim_win_call(win, current_word) or ""
+end
+
 -- Build a minimal ctx literal that snacks source modules accept. Inlined
 -- at each call site (3 sites) to keep this file shim-free.
 local function ctx_for(opts)
@@ -103,15 +114,7 @@ local function ctx_for(opts)
                   or vim.api.nvim_get_current_win()
   local cur_buf = vim.api.nvim_win_get_buf(cur_win)
 
-  -- iter BG: capture the word under cursor in the window the picker was
-  -- invoked from. Sources like grep_word resolve their search term via
-  -- `opts.search(picker)` → `picker:word()`.
-  local cword = ""
-  pcall(function()
-    cword = vim.api.nvim_win_call(cur_win, function()
-      return vim.fn.expand("<cword>")
-    end) or ""
-  end)
+  local cword = M.origin_word(cur_win)
 
   -- iter AY: a picker stub that snacks sources poke at (e.g.
   -- ctx.picker:set_cwd() in git.files, ctx.picker.matcher.pattern in
